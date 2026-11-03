@@ -64,6 +64,21 @@ impl Map {
         self.layers[ty as usize] = Some(layer);
     }
 
+    /// For each unit in layer `child`, the index of its parent unit in layer `parent`,
+    /// or `u32::MAX` if the unit has no parent reference at that level.
+    pub fn parent_indices(&self, child: GeoType, parent: GeoType) -> Result<Vec<u32>> {
+        let child_layer = self.layer(child)
+            .ok_or_else(|| anyhow!("Layer {:?} not present in this map.", child))?;
+        let parent_layer = self.layer(parent)
+            .ok_or_else(|| anyhow!("Layer {:?} not present in this map.", parent))?;
+
+        Ok(child_layer.parents().iter()
+            .map(|refs| refs.get(parent)
+                .and_then(|geo_id| parent_layer.index().get(geo_id).copied())
+                .unwrap_or(u32::MAX))
+            .collect())
+    }
+
     /// Return per-unit geometry statistics for a given layer.
     ///
     /// Each entry is `(geo_id, idx, num_polygons, holes_per_polygon, is_exterior)`.

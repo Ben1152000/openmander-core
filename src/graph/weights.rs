@@ -176,6 +176,14 @@ impl WeightMatrix {
         })
     }
 
+    /// Get all values of a series as f64 (one per row), regardless of original type.
+    pub(crate) fn column_as_f64(&self, series: &str) -> Option<Vec<f64>> {
+        self.series.get(series).map(|(kind, c)| match kind {
+            WeightType::Int => self.int.column(*c).iter().map(|&v| v as f64).collect(),
+            WeightType::F64 => self.f64.column(*c).to_vec(),
+        })
+    }
+
     /// Create a new empty WeightMatrix with a given size, copying the existing series.
     pub(crate) fn copy_of_size(&self, size: usize) -> Self {
         Self {
@@ -285,6 +293,14 @@ mod tests {
         assert_eq!(m.get_as_f64("pop", 2), Some(300.0));
         assert_eq!(m.get_as_f64("area", 1), Some(2.5));
         assert_eq!(m.get_as_f64("missing", 0), None);
+    }
+
+    #[test]
+    fn test_column_as_f64() {
+        let m = make_matrix();
+        assert_eq!(m.column_as_f64("votes"), Some(vec![10.0, 20.0, 30.0]));
+        assert_eq!(m.column_as_f64("area"), Some(vec![1.5, 2.5, 3.5]));
+        assert_eq!(m.column_as_f64("missing"), None);
     }
 
     #[test]

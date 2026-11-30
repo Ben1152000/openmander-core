@@ -15,7 +15,7 @@ pub(crate) struct Partition {
     pub(super) unit_graph: UnitGraph,        // Graph topology for basic units (census block)
     unit_weights: Arc<WeightMatrix>,         // Demographic/election weights for basic units
     region_weights: Arc<WeightMatrix>,       // Summed weights for the entire region (state totals)
-    locked: Vec<bool>,                       // Per-part lock flags; locked parts gain/lose no nodes (part 0 never locked)
+    locked: Vec<bool>,                       // Per-part lock flags; locked parts gain/lose no nodes (part 0 = unassigned blocks stay unassigned)
     // Reusable scratch buffers for contiguity checks (avoids per-call allocations).
     // scratch_a[u] == scratch_gen → "is_neighbor" flag; scratch_b[u] == scratch_gen → "visited".
     pub(super) scratch_a: Vec<u32>,
@@ -100,9 +100,10 @@ impl Partition {
     #[inline]
     pub(crate) fn is_locked(&self, part: u32) -> bool { self.locked[part as usize] }
 
-    /// Lock or unlock a part. Part 0 (unassigned) cannot be locked.
+    /// Lock or unlock a part. Locking part 0 keeps unassigned nodes unassigned (and nothing
+    /// else can become unassigned).
     pub(crate) fn set_locked(&mut self, part: u32, locked: bool) {
-        assert!(part > 0 && part < self.num_parts(), "part {} out of lockable range [1, {})", part, self.num_parts());
+        assert!(part < self.num_parts(), "part {} out of range [0, {})", part, self.num_parts());
         self.locked[part as usize] = locked;
     }
 
@@ -114,6 +115,11 @@ impl Partition {
     pub(crate) fn unlocked_parts(&self) -> Vec<u32> {
         (1..self.num_parts()).filter(|&p| !self.is_locked(p)).collect()
     }
+
+    /// Whether every node is assigned, or the unassigned nodes are locked in place (part 0
+    /// locked). The anneal/tabu optimizers require this.
+    #[inline]
+    pub(crate) fn is_settled(&self) -> bool { self.parts.get(0).is_empty() || self.is_locked(0) }
 
     /// Whether the part locks allow moving `node` into `part`.
     #[inline]
@@ -498,6 +504,15 @@ pub(crate) mod test_helpers {
     pub(crate) fn assign_columns(partition: &mut Partition) {
         let assignments = (0..SIDE * SIDE)
             .map(|i| match i % SIDE { 0 => 1, 1 | 2 => 2, _ => 3 })
+            .collect();
+        partition.set_assignments(assignments);
+    }
+
+    /// Leave column 0 unassigned, columns 1–2 to district 1, columns 3–5 to district 2
+    /// (column 0 stands in for blocks such as water that should stay out of every district).
+    pub(crate) fn assign_with_unassigned_column(partition: &mut Partition) {
+        let assignments = (0..SIDE * SIDE)
+            .map(|i| match i % SIDE { 0 => 0, 1 | 2 => 1, _ => 2 })
             .collect();
         partition.set_assignments(assignments);
     }

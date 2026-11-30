@@ -170,7 +170,7 @@ impl Partition {
 
 #[cfg(test)]
 mod tests {
-    use crate::partition::partition::test_helpers::{SIDE, assign_columns, make_grid_partition};
+    use crate::partition::partition::test_helpers::{SIDE, assign_columns, assign_with_unassigned_column, make_grid_partition};
 
     #[test]
     fn move_node_respects_locks() {
@@ -204,5 +204,16 @@ mod tests {
         let column0: Vec<usize> = (0..SIDE).map(|r| r * SIDE).collect();
         assert!(!p.move_subgraph(&column0, 2, false), "moving into a locked district must be refused");
         assert!(column0.iter().all(|&u| p.assignment(u) == 1));
+    }
+
+    #[test]
+    fn locked_unassigned_part_keeps_unassigned_nodes() {
+        let mut p = make_grid_partition(2);
+        assign_with_unassigned_column(&mut p);
+        p.set_locked(0, true);
+
+        assert!(!p.move_node(0, 1, false), "an unassigned node can't be assigned while part 0 is locked");
+        assert!(!p.move_node(1, 0, false), "a node can't be unassigned while part 0 is locked");
+        assert!(p.move_node(2, 2, false), "moves between unlocked districts are allowed");
     }
 }

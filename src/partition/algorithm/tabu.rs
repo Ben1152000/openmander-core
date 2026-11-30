@@ -21,7 +21,7 @@ impl Partition {
         boundary_factor: f64,
         candidates_per_iter: usize,
     ) {
-        assert!(self.parts.get(0).is_empty(), "part 0 (unassigned) must be empty");
+        assert!(self.is_settled(), "part 0 (unassigned) must be empty unless it is locked");
         assert!(self.num_parts() > 2, "need at least two parts for tabu_balance");
         assert!(
             self.part_weights().contains(series),
@@ -33,7 +33,7 @@ impl Partition {
         let mut rng = rand::thread_rng();
 
         // --- 1. Compute target part weight (same as anneal_balance) ---
-        let part_values = (0..self.num_parts())
+        let part_values = (1..self.num_parts()) // part 0 may hold locked unassigned nodes
             .map(|part| self.part_weights().get_as_f64(series, part as usize).unwrap())
             .collect::<Vec<_>>();
         let target = part_values.iter().sum::<f64>() / (self.num_parts() - 1) as f64;
@@ -230,7 +230,7 @@ impl Partition {
 
 #[cfg(test)]
 mod tests {
-    use crate::partition::partition::test_helpers::{POP, assign_columns, make_grid_partition, nodes_of};
+    use crate::partition::partition::test_helpers::{POP, assign_columns, assign_with_unassigned_column, make_grid_partition, nodes_of};
 
     #[test]
     fn tabu_balance_keeps_locked_district() {
@@ -253,5 +253,16 @@ mod tests {
 
         p.tabu_balance(POP, 50, 5, 0.5, 8);
         assert_eq!(p.assignments(), before);
+    }
+
+    #[test]
+    fn tabu_balance_accepts_locked_unassigned_nodes() {
+        let mut p = make_grid_partition(2);
+        assign_with_unassigned_column(&mut p);
+        p.set_locked(0, true);
+        let unassigned = nodes_of(&p, 0);
+
+        p.tabu_balance(POP, 200, 5, 0.5, 8);
+        assert_eq!(nodes_of(&p, 0), unassigned);
     }
 }

@@ -281,13 +281,13 @@ impl WasmPlan {
         self.inner.recombine(a, b).map_err(js_err)
     }
 
-    /// Lock or unlock a district (1-indexed). While locked, no blocks can be added to or
+    /// Lock or unlock a district (0 = unassigned). While locked, no blocks can be added to or
     /// removed from it, and optimization algorithms leave it unchanged.
     pub fn set_district_locked(&mut self, district: u32, locked: bool) -> Result<(), JsValue> {
         self.inner.set_district_locked(district, locked).map_err(js_err)
     }
 
-    /// The locked districts, in ascending order.
+    /// The locked districts, in ascending order (0 = unassigned).
     pub fn locked_districts(&self) -> Uint32Array {
         Uint32Array::from(self.inner.locked_districts().as_slice())
     }

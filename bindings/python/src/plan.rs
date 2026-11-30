@@ -221,20 +221,20 @@ impl Plan {
         })
     }
 
-    /// Lock or unlock a district (1-indexed). While locked, no blocks can be added to or
+    /// Lock or unlock a district (0 = unassigned). While locked, no blocks can be added to or
     /// removed from it, and optimization algorithms leave it unchanged.
     pub fn set_district_locked(&mut self, district: u32, locked: bool) -> PyResult<()> {
         self.inner.set_district_locked(district, locked)
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    /// Whether a district (1-indexed) is locked.
+    /// Whether a district (0 = unassigned) is locked.
     pub fn is_district_locked(&self, district: u32) -> PyResult<bool> {
         self.inner.is_district_locked(district)
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    /// The locked districts, in ascending order.
+    /// The locked districts, in ascending order (0 = unassigned).
     pub fn locked_districts(&self) -> Vec<u32> {
         self.inner.locked_districts()
     }

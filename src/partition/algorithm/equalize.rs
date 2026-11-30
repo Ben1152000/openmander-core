@@ -1741,7 +1741,7 @@ struct Transfer {
 
 #[cfg(test)]
 mod tests {
-    use crate::partition::partition::test_helpers::{POP, assign_columns, make_grid_partition, nodes_of};
+    use crate::partition::partition::test_helpers::{POP, assign_columns, assign_with_unassigned_column, make_grid_partition, nodes_of};
 
     #[test]
     fn equalize_keeps_locked_district() {
@@ -1768,5 +1768,18 @@ mod tests {
         p.equalize(POP, 0.01, 50);
         assert!(p.equalize_step(POP, 0.01));
         assert_eq!(p.assignments(), before);
+    }
+
+    #[test]
+    fn equalize_keeps_locked_unassigned_nodes() {
+        let mut p = make_grid_partition(2);
+        assign_with_unassigned_column(&mut p);
+        p.set_locked(0, true);
+        let unassigned = nodes_of(&p, 0);
+
+        p.equalize(POP, 0.01, 200);
+        assert_eq!(nodes_of(&p, 0), unassigned);
+        assert_eq!(p.part_total(POP, 1), 150.0);
+        assert_eq!(p.part_total(POP, 2), 150.0);
     }
 }

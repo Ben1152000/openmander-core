@@ -88,21 +88,25 @@ impl Plan {
 
     /// Lock or unlock a district. While locked, no blocks can be added to or removed from
     /// it: painting skips it, and optimization algorithms treat it as fixed.
+    ///
+    /// District 0 (unassigned) can be locked too: unassigned blocks then stay unassigned
+    /// (e.g. water blocks left out of every district) and no block can be unassigned.
+    /// Randomizers and optimizers work around them, and anneal/tabu accept them.
     pub fn set_district_locked(&mut self, district: u32, locked: bool) -> Result<()> {
-        self.ensure_district(district)?;
+        self.ensure_lockable(district)?;
         self.partition.set_locked(district, locked);
         Ok(())
     }
 
     /// Whether a district is locked.
     pub fn is_district_locked(&self, district: u32) -> Result<bool> {
-        self.ensure_district(district)?;
+        self.ensure_lockable(district)?;
         Ok(self.partition.is_locked(district))
     }
 
-    /// The locked districts, in ascending order.
+    /// The locked districts, in ascending order (0 = the unassigned district).
     pub fn locked_districts(&self) -> Vec<u32> {
-        (1..=self.num_districts).filter(|&d| self.partition.is_locked(d)).collect()
+        (0..=self.num_districts).filter(|&d| self.partition.is_locked(d)).collect()
     }
 
     /// Check that `district` is a real district (1-indexed; 0 = unassigned is rejected).
@@ -114,16 +118,25 @@ impl Plan {
         Ok(())
     }
 
+    /// Check that `district` can be locked (0 = unassigned through `num_districts`).
+    fn ensure_lockable(&self, district: u32) -> Result<()> {
+        anyhow::ensure!(
+            district <= self.num_districts,
+            "district {} out of range [0, {}]", district, self.num_districts
+        );
+        Ok(())
+    }
+
     /// Check that painting into `district` is allowed (in range and not locked).
     fn ensure_paintable(&self, district: u32) -> Result<()> {
         anyhow::ensure!(
             district <= self.num_districts,
             "district {} out of range [0, {}]", district, self.num_districts
         );
-        anyhow::ensure!(
-            !self.partition.is_locked(district),
-            "district {} is locked; unlock it before adding blocks", district
-        );
+        if self.partition.is_locked(district) {
+            if district == 0 { anyhow::bail!("the unassigned district is locked; unlock it before erasing blocks") }
+            anyhow::bail!("district {} is locked; unlock it before adding blocks", district);
+        }
         Ok(())
     }
 
@@ -154,9 +167,15 @@ impl Plan {
     }
 
     /// Preconditions shared by the annealing and tabu optimizers.
+    /// Unassigned blocks are allowed if district 0 is locked (they stay put).
     fn ensure_annealable(&self, operation: &str) -> Result<()> {
         anyhow::ensure!(self.num_districts >= 2, "{} needs at least two districts", operation);
-        self.ensure_fully_assigned(operation)
+        anyhow::ensure!(
+            self.partition.is_settled(),
+            "{} requires every block to be assigned to a district (or the unassigned district to be locked)",
+            operation
+        );
+        Ok(())
     }
 
     /// Check that every metric of `objective` can be evaluated on this map.

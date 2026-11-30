@@ -64,20 +64,35 @@ impl Partition {
         Some(dist.sample(rng) as u32)
     }
 
-    /// Clear every node outside locked parts back to unassigned (0), keeping locked parts intact.
-    fn clear_unlocked_assignments(&mut self) {
-        if !self.any_locked() { return self.clear_assignments() }
-        let assignments = self.assignments().into_iter()
-            .map(|p| if self.is_locked(p) { p } else { 0 })
-            .collect();
-        self.set_assignments(assignments);
+    /// Unassign every free node (one not in a locked part) and return the free mask.
+    /// If part 0 is locked but holds every node (a fresh plan), the lock is released first.
+    ///
+    /// Locked parts keep their nodes. If part 0 is locked, the nodes already unassigned are
+    /// not free either: they end up in part 0 alongside the cleared free nodes, so callers must
+    /// use the mask (not `assignment == 0`) to tell which nodes to redistribute.
+    fn clear_free_nodes(&mut self) -> Vec<bool> {
+        // A part-0 lock over every node would leave nothing to randomize, so release it.
+        if self.is_locked(0) && self.parts.get(0).len() == self.num_nodes() {
+            self.set_locked(0, false);
+        }
+        let free: Vec<bool> = (0..self.num_nodes()).map(|u| !self.is_locked(self.assignment(u))).collect();
+        if !self.any_locked() {
+            self.clear_assignments();
+        } else {
+            let assignments = (0..self.num_nodes())
+                .map(|u| if free[u] { 0 } else { self.assignment(u) })
+                .collect();
+            self.set_assignments(assignments);
+        }
+        free
     }
 
     /// Randomly assign all nodes outside locked parts to contiguous unlocked parts.
     ///
-    /// Each unlocked part is seeded with a random unassigned node, then parts grow by
-    /// repeatedly assigning a random unassigned node that borders an unlocked part.
-    /// Nodes reachable only through locked parts remain unassigned.
+    /// Each unlocked part is seeded with a random free node, then parts grow by repeatedly
+    /// assigning a random free node that borders an unlocked part. Nodes reachable only
+    /// through locked parts remain unassigned. If part 0 is locked, unassigned nodes stay
+    /// unassigned.
     ///
     /// Known limitation: this assumes the unlocked nodes form one connected region. If locked
     /// parts cut them into several regions and no seed lands in one of them, that region stays
@@ -85,23 +100,29 @@ impl Partition {
     /// will panic on the result.
     pub(crate) fn random_seed_fill(&mut self) {
         let mut rng = rand::thread_rng();
-        self.clear_unlocked_assignments();
+        let free = self.clear_free_nodes();
 
-        // Unassigned nodes adjacent to a growing (unlocked) part, sampled uniformly.
+        // Free nodes are moved out of part 0 below, so lift a part-0 lock for the duration;
+        // the free mask keeps the locked-in unassigned nodes untouched.
+        let unassigned_locked = self.is_locked(0);
+        self.set_locked(0, false);
+
+        // Unassigned free nodes adjacent to a growing (unlocked) part, sampled uniformly.
         let mut growable = Vec::new();
         let mut in_growable = vec![false; self.num_nodes()];
         let mut push_neighbors = |partition: &Self, node: usize, growable: &mut Vec<usize>| {
             for v in partition.graph().edges(node) {
-                if partition.assignment(v) == 0 && !in_growable[v] {
+                if free[v] && partition.assignment(v) == 0 && !in_growable[v] {
                     in_growable[v] = true;
                     growable.push(v);
                 }
             }
         };
 
-        // Seed parts with random starting nodes.
-        for part in self.unlocked_parts() {
-            let Some(seed) = self.random_unassigned_node(&mut rng) else { break };
+        // Seed parts with distinct random free nodes.
+        let mut seeds: Vec<usize> = (0..self.num_nodes()).filter(|&u| free[u]).collect();
+        seeds.shuffle(&mut rng);
+        for (part, seed) in self.unlocked_parts().into_iter().zip(seeds) {
             self.move_node(seed, part, false);
             push_neighbors(self, seed, &mut growable);
         }
@@ -118,11 +139,14 @@ impl Partition {
             self.move_node(u, part, false);
             push_neighbors(self, u, &mut growable);
         }
+
+        self.set_locked(0, unassigned_locked);
     }
 
     /// Assign all nodes outside locked parts to unlocked districts by building a minimum
     /// spanning tree weighted to prefer intra-county edges, then greedily cutting subtrees
-    /// from the leaves inward. Locked parts keep their nodes.
+    /// from the leaves inward. Locked parts keep their nodes, and if part 0 is locked, unassigned
+    /// nodes stay unassigned.
     ///
     /// Known limitation: this assumes the unlocked nodes form one connected region. The spanning
     /// tree only reaches the region containing the first free node; any region cut off by locked
@@ -134,7 +158,7 @@ impl Partition {
     pub(crate) fn random_minimize_county_splits(&mut self, series: &str, vtd_ids: &[u32], county_ids: &[u32]) {
         use crate::partition::structures::SpanningTree;
 
-        self.clear_unlocked_assignments();
+        let free = self.clear_free_nodes();
 
         let n = self.num_nodes();
         let districts = self.unlocked_parts();
@@ -142,8 +166,8 @@ impl Partition {
         if num_districts == 0 { return }
         let mut rng = rand::thread_rng();
 
-        // Only nodes outside locked parts are redistributed.
-        let free_nodes: Vec<usize> = (0..n).filter(|&u| self.assignment(u) == 0).collect();
+        // Only free nodes (outside locked parts, including a locked part 0) are redistributed.
+        let free_nodes: Vec<usize> = (0..n).filter(|&u| free[u]).collect();
         if free_nodes.is_empty() { return }
 
         // Steps 1 & 2: random edge weights with penalties for boundary-crossing edges.
@@ -161,7 +185,9 @@ impl Partition {
         // `minimum_spanning_tree`, which only uses edges between nodes in its node set).
         let tree = SpanningTree::minimum_spanning_tree(free_nodes.clone(), n, &weighted_adj);
 
-        let total  = self.part_total(series, 0); // population outside locked parts
+        let total: f64 = free_nodes.iter() // population outside locked parts
+            .map(|&u| self.unit_weights().get_as_f64(series, u).unwrap())
+            .sum();
         let target = total / num_districts as f64;
 
         // Step 4a: bottom-up accumulation — compute subtree populations once.
@@ -218,7 +244,7 @@ impl Partition {
 
 #[cfg(test)]
 mod tests {
-    use crate::partition::partition::test_helpers::{POP, SIDE, assign_columns, make_grid_partition, nodes_of};
+    use crate::partition::partition::test_helpers::{POP, SIDE, assign_columns, assign_with_unassigned_column, make_grid_partition, nodes_of};
 
     #[test]
     fn random_seed_fill_keeps_locked_district() {
@@ -245,5 +271,48 @@ mod tests {
         assert_eq!(nodes_of(&p, 1), locked_before);
         assert!(p.part_nodes(0).is_empty());
         assert!(!p.part_nodes(2).is_empty() && !p.part_nodes(3).is_empty());
+    }
+
+    /// Column 0 of the grid, sorted.
+    fn column0() -> Vec<usize> { (0..SIDE).map(|r| r * SIDE).collect() }
+
+    #[test]
+    fn randomizers_release_a_part0_lock_over_every_node() {
+        let zeros = vec![0u32; SIDE * SIDE];
+        for minimize_splits in [false, true] {
+            let mut p = make_grid_partition(2);
+            p.set_locked(0, true); // fresh plan: every node is unassigned
+            if minimize_splits { p.random_minimize_county_splits(POP, &zeros, &zeros) } else { p.random_seed_fill() }
+            assert!(!p.is_locked(0), "the lock is released");
+            assert!(p.part_nodes(0).is_empty(), "every node is assigned");
+        }
+    }
+
+    #[test]
+    fn random_seed_fill_keeps_locked_unassigned_nodes() {
+        for _ in 0..20 {
+            let mut p = make_grid_partition(2);
+            assign_with_unassigned_column(&mut p);
+            p.set_locked(0, true);
+
+            p.random_seed_fill();
+            assert_eq!(nodes_of(&p, 0), column0(), "locked unassigned nodes stay unassigned");
+            assert!(p.is_locked(0), "the part-0 lock is restored");
+            assert!(!p.part_nodes(1).is_empty() && !p.part_nodes(2).is_empty());
+        }
+    }
+
+    #[test]
+    fn random_minimize_county_splits_keeps_locked_unassigned_nodes() {
+        let mut p = make_grid_partition(2);
+        assign_with_unassigned_column(&mut p);
+        p.set_locked(0, true);
+
+        let zeros = vec![0u32; SIDE * SIDE];
+        p.random_minimize_county_splits(POP, &zeros, &zeros);
+        assert_eq!(nodes_of(&p, 0), column0());
+        // The 30 free blocks are split evenly between the two districts.
+        assert_eq!(p.part_total(POP, 1) + p.part_total(POP, 2), 300.0);
+        assert!(!p.part_nodes(1).is_empty() && !p.part_nodes(2).is_empty());
     }
 }

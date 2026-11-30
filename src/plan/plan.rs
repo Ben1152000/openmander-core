@@ -141,9 +141,10 @@ impl Plan {
     }
 
     /// Exact equalization assumes every district can reach the common target, which a
-    /// locked district can't, so it is refused while any district is locked.
+    /// locked district can't, so it is refused while any real district is locked. A locked
+    /// district 0 is fine: exact equalization never moves unassigned blocks.
     fn ensure_no_locks(&self, operation: &str) -> Result<()> {
-        let locked = self.locked_districts();
+        let locked: Vec<u32> = self.locked_districts().into_iter().filter(|&d| d != 0).collect();
         anyhow::ensure!(
             locked.is_empty(),
             "{} is not supported while districts are locked (locked: {:?})", operation, locked
@@ -154,15 +155,6 @@ impl Plan {
     /// Check that `series` is a column of the map's block data.
     fn ensure_series(&self, series: &str) -> Result<()> {
         anyhow::ensure!(self.partition.has_series(series), "series '{}' not found in map data", series);
-        Ok(())
-    }
-
-    /// Check that every block is assigned (several algorithms require it).
-    fn ensure_fully_assigned(&self, operation: &str) -> Result<()> {
-        anyhow::ensure!(
-            self.partition.part_is_empty(0),
-            "{} requires every block to be assigned to a district", operation
-        );
         Ok(())
     }
 
@@ -289,7 +281,6 @@ impl Plan {
             .collect();
 
         self.ensure_series(series)?;
-        self.ensure_fully_assigned("exact equalization")?;
         let stats = self.partition.equalize_exact(series, &county_ids);
         Ok((stats.blocks_moved, stats.fallback_edges))
     }
@@ -312,7 +303,6 @@ impl Plan {
             .collect();
 
         self.ensure_series(series)?;
-        self.ensure_fully_assigned("exact equalization")?;
         Ok(self.partition.debug_equalization_graph(series, &county_ids))
     }
 

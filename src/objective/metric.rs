@@ -131,6 +131,26 @@ impl Metric {
         }
     }
 
+    /// Check that this metric can be evaluated: every series it reads exists (per `has_series`)
+    /// and the metric kind is implemented.
+    pub(crate) fn validate(&self, has_series: impl Fn(&str) -> bool) -> anyhow::Result<()> {
+        let series: &[&String] = match &self.kind {
+            MetricKind::PopulationDeviation { pop_series }
+            | MetricKind::PopulationDeviationAbsolute { pop_series }
+            | MetricKind::PopulationDeviationSmooth { pop_series }
+            | MetricKind::PopulationDeviationSharp { pop_series } => &[pop_series],
+            MetricKind::CompactnessPolsbyPopper | MetricKind::CompactnessSchwartzberg => &[],
+            MetricKind::CompetitivenessBinary { dem_series, rep_series, .. }
+            | MetricKind::CompetitivenessQuadratic { dem_series, rep_series, .. }
+            | MetricKind::CompetitivenessGaussian { dem_series, rep_series, .. } => &[dem_series, rep_series],
+            MetricKind::Proportionality { .. } => anyhow::bail!("the proportionality metric is not implemented yet"),
+        };
+        if let Some(missing) = series.iter().find(|s| !has_series(s)) {
+            anyhow::bail!("series '{}' not found in map data", missing);
+        }
+        Ok(())
+    }
+
     /// Compute the overall score for this metric by aggregating per-district scores.
     /// Currently uses average for all metrics, but can be customized per metric type in the future.
     pub(crate) fn compute_score(&self, partition: &Partition) -> f64 {

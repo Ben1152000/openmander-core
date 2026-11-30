@@ -15,6 +15,7 @@ pub(crate) struct Partition {
     pub(super) unit_graph: UnitGraph,        // Graph topology for basic units (census block)
     unit_weights: Arc<WeightMatrix>,         // Demographic/election weights for basic units
     region_weights: Arc<WeightMatrix>,       // Summed weights for the entire region (state totals)
+    locked: Vec<bool>,                       // Per-part lock flags; locked parts gain/lose no nodes (part 0 never locked)
     // Reusable scratch buffers for contiguity checks (avoids per-call allocations).
     // scratch_a[u] == scratch_gen → "is_neighbor" flag; scratch_b[u] == scratch_gen → "visited".
     pub(super) scratch_a: Vec<u32>,
@@ -51,6 +52,7 @@ impl Partition {
             unit_graph,
             unit_weights,
             region_weights,
+            locked: vec![false; num_parts],
             scratch_a: vec![0u32; node_count],
             scratch_b: vec![0u32; node_count],
             scratch_gen: 0,
@@ -88,6 +90,35 @@ impl Partition {
             .enumerate()
             .filter_map(|(node, &p)| if p == part as usize { Some(node) } else { None })
             .collect()
+    }
+
+    /// Whether `series` is a column of the per-unit weights.
+    #[inline]
+    pub(crate) fn has_series(&self, series: &str) -> bool { self.unit_weights.contains(series) }
+
+    /// Whether a part is locked (no nodes may be moved into or out of it).
+    #[inline]
+    pub(crate) fn is_locked(&self, part: u32) -> bool { self.locked[part as usize] }
+
+    /// Lock or unlock a part. Part 0 (unassigned) cannot be locked.
+    pub(crate) fn set_locked(&mut self, part: u32, locked: bool) {
+        assert!(part > 0 && part < self.num_parts(), "part {} out of lockable range [1, {})", part, self.num_parts());
+        self.locked[part as usize] = locked;
+    }
+
+    /// Whether any part is locked.
+    #[inline]
+    pub(crate) fn any_locked(&self) -> bool { self.locked.iter().any(|&l| l) }
+
+    /// Real parts (excluding unassigned 0) that are not locked.
+    pub(crate) fn unlocked_parts(&self) -> Vec<u32> {
+        (1..self.num_parts()).filter(|&p| !self.is_locked(p)).collect()
+    }
+
+    /// Whether the part locks allow moving `node` into `part`.
+    #[inline]
+    pub(crate) fn can_move(&self, node: usize, part: u32) -> bool {
+        !self.is_locked(self.assignment(node)) && !self.is_locked(part)
     }
 
     /// Get the set of boundary nodes for a given part.
@@ -416,5 +447,65 @@ impl Partition {
 
     pub(super) fn update_on_merge_parts(&mut self, target: u32, source: u32) {
         self.part_graph.merge_into(target as usize, source as usize);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    //! Shared fixture: a small synthetic grid of square blocks.
+
+    use std::{collections::HashMap, sync::Arc};
+
+    use geo::{LineString, MultiPolygon, Polygon};
+    use geograph::Region;
+
+    use crate::{graph::{UnitGraph, WeightMatrix}, partition::Partition};
+
+    pub(crate) const SIDE: usize = 6;
+    pub(crate) const POP: &str = "pop";
+
+    /// A SIDE × SIDE grid of unit squares; node `r * SIDE + c` sits at row r, column c.
+    /// Every block has population 10.
+    pub(crate) fn make_grid_partition(num_districts: usize) -> Partition {
+        let size = 0.01; // degrees
+        let polys = (0..SIDE * SIDE).map(|i| {
+            let (x, y) = ((i % SIDE) as f64 * size, (i / SIDE) as f64 * size);
+            MultiPolygon(vec![Polygon::new(
+                LineString::from(vec![(x, y), (x + size, y), (x + size, y + size), (x, y + size), (x, y)]),
+                vec![],
+            )])
+        }).collect();
+        let region = match Region::new(polys, None) {
+            Ok(region) => Arc::new(region),
+            Err(e) => panic!("failed to build grid region: {e:?}"),
+        };
+
+        let n = SIDE * SIDE;
+        let unit_weights = Arc::new(WeightMatrix::new(
+            n,
+            HashMap::from([(POP.to_string(), vec![10i64; n])]),
+            HashMap::new(),
+        ));
+        let region_weights = Arc::new(WeightMatrix::new(
+            1,
+            HashMap::from([(POP.to_string(), vec![10 * n as i64])]),
+            HashMap::new(),
+        ));
+        Partition::new(num_districts + 1, UnitGraph(region), unit_weights, region_weights)
+    }
+
+    /// Assign column 0 to district 1, columns 1–2 to district 2, columns 3–5 to district 3.
+    pub(crate) fn assign_columns(partition: &mut Partition) {
+        let assignments = (0..SIDE * SIDE)
+            .map(|i| match i % SIDE { 0 => 1, 1 | 2 => 2, _ => 3 })
+            .collect();
+        partition.set_assignments(assignments);
+    }
+
+    /// Nodes currently in `part`, sorted.
+    pub(crate) fn nodes_of(partition: &Partition, part: u32) -> Vec<usize> {
+        let mut nodes = partition.part_nodes(part);
+        nodes.sort_unstable();
+        nodes
     }
 }

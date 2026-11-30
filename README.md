@@ -50,6 +50,10 @@ plan.equalize(
 
 # Export block-level assignments
 plan.to_csv("block_assignments.csv")
+
+# Or export a prefix-compressed plan: any GEOID prefix whose blocks all share a
+# district (e.g. a whole county) is written as one row. load_csv reads both formats.
+plan.to_csv("block_assignments.csv", compress=True)
 ```
 
 The Python interface exposes high-level abstractions (`Map`, `Plan`, and optimization helpers) suitable for exploratory analysis, batch experiments, and integration with scientific Python tooling.

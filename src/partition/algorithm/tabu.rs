@@ -28,6 +28,8 @@ impl Partition {
             "part_weights must contain series '{series}'"
         );
 
+        if self.unlocked_parts().len() < 2 { return } // no legal moves between unlocked parts
+
         let mut rng = rand::thread_rng();
 
         // --- 1. Compute target part weight (same as anneal_balance) ---
@@ -93,7 +95,7 @@ impl Partition {
                     .graph()
                     .edges(node)
                     .map(|v| self.assignment(v))
-                    .filter(|&p| p != src && p != 0)
+                    .filter(|&p| p != src && p != 0 && !self.is_locked(p))
                     .collect::<Vec<_>>();
                 dest_parts.sort();
                 dest_parts.dedup();
@@ -223,5 +225,33 @@ impl Partition {
         // If you want to *restore* the global best solution, add a method
         // to reset assignments from `best_assignments` and recompute caches.
         *self = best_partition;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::partition::partition::test_helpers::{POP, assign_columns, make_grid_partition, nodes_of};
+
+    #[test]
+    fn tabu_balance_keeps_locked_district() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(3, true);
+        let locked_before = nodes_of(&p, 3);
+
+        p.tabu_balance(POP, 200, 5, 0.5, 8);
+        assert_eq!(nodes_of(&p, 3), locked_before);
+    }
+
+    #[test]
+    fn tabu_balance_is_noop_without_two_unlocked_districts() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(1, true);
+        p.set_locked(2, true);
+        let before = p.assignments();
+
+        p.tabu_balance(POP, 50, 5, 0.5, 8);
+        assert_eq!(p.assignments(), before);
     }
 }

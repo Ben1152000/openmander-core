@@ -14,17 +14,38 @@ pub(crate) struct EqualizeStats {
 }
 
 impl Partition {
-    /// Find the part with the minimum total weight.
+    /// Find the unlocked part with the minimum total weight.
     /// Returns (part, part_weight).
     fn part_with_min_weight(&self, series: &str) -> (u32, f64) {
         assert!(self.num_parts() > 1, "cannot find min part with only one part");
         assert!(self.unit_weights().contains(series),
             "series '{}' not found in node weights", series);
 
-        (1..self.num_parts())
+        self.unlocked_parts().into_iter()
             .map(|p| (p, self.part_weights().get_as_f64(series, p as usize).unwrap()))
             .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-            .unwrap()
+            .expect("at least one unlocked part")
+    }
+
+    /// Target weight per unlocked part: the unlocked parts' total divided evenly among them.
+    /// Locked parts keep their weight, so they are excluded from both sides.
+    fn unlocked_target(&self, series: &str) -> f64 {
+        let parts = self.unlocked_parts();
+        let total = parts.iter()
+            .map(|&p| self.part_weights().get_as_f64(series, p as usize).unwrap())
+            .sum::<f64>();
+        total / parts.len() as f64
+    }
+
+    /// Absolute deviation from `target` for each real part (index p-1); 0 for locked parts.
+    fn unlocked_deviations(&self, series: &str, target: f64) -> (Vec<f64>, Vec<f64>) {
+        let totals = (1..self.num_parts())
+            .map(|p| self.part_weights().get_as_f64(series, p as usize).unwrap())
+            .collect::<Vec<_>>();
+        let deviations = totals.iter().enumerate()
+            .map(|(i, &t)| if self.is_locked(i as u32 + 1) { 0.0 } else { (t - target).abs() })
+            .collect::<Vec<_>>();
+        (totals, deviations)
     }
 
     /// Attempt to find neighboring parts to a given part by sampling its frontier.
@@ -41,7 +62,7 @@ impl Partition {
             let node = frontier[rng.gen_range(0..frontier.len())];
             neighbors.extend(self.graph().edges(node)
                 .map(|u| self.assignment(u))
-                .filter(|&p| p != 0 && p != part));
+                .filter(|&p| p != 0 && p != part && !self.is_locked(p)));
         }
 
         neighbors.into_iter().collect()
@@ -97,25 +118,20 @@ impl Partition {
 
     /// Run one outer iteration of equalization. Returns `true` if all parts are within tolerance.
     /// Intended for chunked execution from JS: call in a loop, yielding between calls.
+    /// Locked parts are left untouched; unlocked parts are equalized to the average of the
+    /// unlocked parts.
     pub(crate) fn equalize_step(&mut self, series: &str, tolerance: f64) -> bool {
         assert_ne!(self.num_parts(), 1, "cannot equalize with only one part");
         assert!(self.unit_weights().contains(series),
             "series '{}' not found in node weights", series);
+        if self.unlocked_parts().len() < 2 { return true } // nothing can be rebalanced
 
         let mut rng = rand::thread_rng();
 
-        let total = (1..self.num_parts())
-            .map(|p| self.part_weights().get_as_f64(series, p as usize).unwrap())
-            .sum::<f64>();
-        let target = total / ((self.num_parts() - 1) as f64);
+        let target = self.unlocked_target(series);
         let allowed = target * tolerance;
 
-        let totals = (1..self.num_parts())
-            .map(|p| self.part_weights().get_as_f64(series, p as usize).unwrap())
-            .collect::<Vec<_>>();
-        let deviations = totals.iter()
-            .map(|&t| (t - target).abs())
-            .collect::<Vec<_>>();
+        let (totals, deviations) = self.unlocked_deviations(series, target);
         let largest_deviation = *deviations.iter()
             .max_by(|a, b| a.partial_cmp(b).unwrap()).unwrap();
 
@@ -156,30 +172,25 @@ impl Partition {
     /// `series` should name a column in node_weights.series.
     /// `tolerance` is the allowed fraction deviation from ideal (e.g. 0.01 = ±1%).
     /// `max_iter` is the maximum number of equalization passes to attempt.
+    /// Locked parts are left untouched; unlocked parts are equalized to the average of the
+    /// unlocked parts.
     pub(crate) fn equalize(&mut self, series: &str, tolerance: f64, max_iter: usize) {
         assert_ne!(self.num_parts(), 1, "cannot equalize with only one part");
         assert!(self.unit_weights().contains(series),
             "series '{}' not found in node weights", series);
+        if self.unlocked_parts().len() < 2 { return } // nothing can be rebalanced
 
         let mut rng = rand::thread_rng();
 
-        // Compute target population and tolerance band (ignoring unassigned part 0).
-        let total = (1..self.num_parts())
-            .map(|part| self.part_weights().get_as_f64(series, part as usize).unwrap())
-            .sum::<f64>();
-        let target = total / ((self.num_parts() - 1) as f64);
+        // Compute target population and tolerance band (ignoring unassigned part 0 and locked parts).
+        let target = self.unlocked_target(series);
         let allowed = target * tolerance;
 
         println!("Target population per part: {:.0} ±{:.0}", target, allowed);
 
         // Iterate until all parts are within tolerance, or we give up.
         for i in 0..max_iter {
-            let totals = (1..self.num_parts())
-                .map(|p| self.part_weights().get_as_f64(series, p as usize).unwrap())
-                .collect::<Vec<_>>();
-            let deviations = totals.iter()
-                .map(|&total| (total - target).abs())
-                .collect::<Vec<_>>();
+            let (totals, deviations) = self.unlocked_deviations(series, target);
 
             // Find the worst-offending part (max absolute deviation).
             let largest_deviation = *deviations.iter()
@@ -198,13 +209,14 @@ impl Partition {
             // If the part total is more than twice the target, split into two districts while the smallest.
             if totals[part as usize - 1] > target * 2.0 {
                 let (smallest, _) = self.part_with_min_weight(series);
-                let (neighbor, _) = self.sample_neighboring_parts(smallest, 8, &mut rng).iter()
+                let neighbor = self.sample_neighboring_parts(smallest, 8, &mut rng).iter()
                     .map(|&p| (p, self.part_weights().get_as_f64(series, p as usize).unwrap()))
                     .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-                    .unwrap();
+                    .map(|(p, _)| p);
 
                 // If merged successfully, assign a random frontier to the eliminated district and equalize with part
-                if let Some(new_part) = self.merge_parts(neighbor, smallest, false) {
+                if let Some(neighbor) = neighbor
+                    && let Some(new_part) = self.merge_parts(neighbor, smallest, false) {
                     let frontier = self.frontiers.get(part as usize);
                     if !frontier.is_empty() {
                         let node = frontier[rng.gen_range(0..frontier.len())];
@@ -227,9 +239,7 @@ impl Partition {
         }
 
         println!("Equalization incomplete, max deviation {:.0}",
-            (1..self.num_parts())
-                .map(|p| self.part_weights().get_as_f64(series, p as usize).unwrap())
-                .map(|total| (total - target).abs())
+            self.unlocked_deviations(series, target).1.into_iter()
                 .max_by(|a, b| a.partial_cmp(b).unwrap()).unwrap()
         );
     }
@@ -1727,4 +1737,36 @@ struct Transfer {
     to: u32,
     /// Block-level unit indices to reassign.
     nodes: Vec<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::partition::partition::test_helpers::{POP, assign_columns, make_grid_partition, nodes_of};
+
+    #[test]
+    fn equalize_keeps_locked_district() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(3, true); // the largest district: unlocked targets exclude it
+        let locked_before = nodes_of(&p, 3);
+
+        p.equalize(POP, 0.01, 200);
+        assert_eq!(nodes_of(&p, 3), locked_before);
+        // Districts 1 and 2 share 18 blocks; equalized, each holds 9 (pop 90).
+        assert_eq!(p.part_total(POP, 1), 90.0);
+        assert_eq!(p.part_total(POP, 2), 90.0);
+    }
+
+    #[test]
+    fn equalize_is_noop_without_two_unlocked_districts() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(1, true);
+        p.set_locked(2, true);
+        let before = p.assignments();
+
+        p.equalize(POP, 0.01, 50);
+        assert!(p.equalize_step(POP, 0.01));
+        assert_eq!(p.assignments(), before);
+    }
 }

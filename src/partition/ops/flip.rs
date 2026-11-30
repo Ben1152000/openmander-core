@@ -3,12 +3,14 @@ use crate::partition::Partition;
 impl Partition {
     /// Move a single node to a different part, updating caches.
     /// `check` toggles whether to check contiguity constraints.
-    pub(crate) fn move_node(&mut self, node: usize, part: u32, check: bool) {
+    /// Returns `false` (and does nothing) if the node is already in `part` or if the
+    /// source or destination part is locked.
+    pub(crate) fn move_node(&mut self, node: usize, part: u32, check: bool) -> bool {
         assert!(node < self.num_nodes(), "node {} out of range", node);
         assert!(part < self.num_parts(), "part {} out of range [0, {})", part, self.num_parts());
 
         let prev = self.assignment(node);
-        if prev == part { return }
+        if prev == part || !self.can_move(node, part) { return false }
 
         // Ensure move will not break contiguity.
         if check { assert!(self.check_node_contiguity(node, part), "moving node {} would break contiguity of part {}", node, prev); }
@@ -64,13 +66,16 @@ impl Partition {
 
         // Update aggregated integer totals (subtract from old, add to new).
         self.update_on_node_move(node, prev, part);
+        true
     }
 
     /// Move a connected subgraph to a different part, updating caches.
     /// `check` toggles whether to check contiguity constraints.
-    pub(crate) fn move_subgraph(&mut self, nodes: &[usize], part: u32, check: bool) {
+    /// Returns `false` (and does nothing) if the subgraph is empty or if the source or
+    /// destination part is locked.
+    pub(crate) fn move_subgraph(&mut self, nodes: &[usize], part: u32, check: bool) -> bool {
         assert!(part < self.num_parts(), "part {} out of range [0, {})", part, self.num_parts());
-        if nodes.is_empty() { return }
+        if nodes.is_empty() || self.is_locked(part) { return false }
 
         // Deduplicate and validate indices.
         let mut subgraph = Vec::with_capacity(nodes.len());
@@ -79,6 +84,7 @@ impl Partition {
             assert!(u < self.graph().node_count(), "node {} out of range", u);
             if !in_subgraph[u] { in_subgraph[u] = true; subgraph.push(u); }
         }
+        if subgraph.iter().any(|&u| self.is_locked(self.assignment(u))) { return false }
 
         // Single node case: use move_node for efficiency and simplicity.
         if subgraph.len() == 1 { return self.move_node(subgraph[0], part, check);}
@@ -139,6 +145,7 @@ impl Partition {
 
         // Batch-update per-part totals.
         self.update_on_subgraph_move(&subgraph, prev, part);
+        true
     }
 
     /// Articulation-aware move: move `u` and (if needed) the minimal "dangling" component
@@ -158,5 +165,44 @@ impl Partition {
             subgraph.push(node);
             self.move_subgraph(&subgraph, part, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::partition::partition::test_helpers::{SIDE, assign_columns, make_grid_partition};
+
+    #[test]
+    fn move_node_respects_locks() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(1, true);
+
+        // Node 1 (column 1, district 2) borders node 0 (column 0, locked district 1).
+        assert!(!p.move_node(0, 2, false), "moving out of a locked district must be refused");
+        assert!(!p.move_node(1, 1, false), "moving into a locked district must be refused");
+        assert_eq!(p.assignment(0), 1);
+        assert_eq!(p.assignment(1), 2);
+
+        assert!(p.move_node(2, 3, false), "moves between unlocked districts are allowed");
+        assert_eq!(p.assignment(2), 3);
+
+        p.set_locked(1, false);
+        assert!(p.move_node(1, 1, false), "unlocking re-enables moves");
+    }
+
+    #[test]
+    fn move_subgraph_respects_locks() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(2, true);
+
+        let column1: Vec<usize> = (0..SIDE).map(|r| r * SIDE + 1).collect();
+        assert!(!p.move_subgraph(&column1, 1, false), "moving out of a locked district must be refused");
+        assert!(column1.iter().all(|&u| p.assignment(u) == 2));
+
+        let column0: Vec<usize> = (0..SIDE).map(|r| r * SIDE).collect();
+        assert!(!p.move_subgraph(&column0, 2, false), "moving into a locked district must be refused");
+        assert!(column0.iter().all(|&u| p.assignment(u) == 1));
     }
 }

@@ -75,6 +75,7 @@ impl Partition {
         assert!(self.parts.get(0).is_empty(), "part 0 (unassigned) must be empty");
         assert!(self.num_parts() > 2, "need at least two parts for anneal_balance");
         assert!(self.part_weights().contains(series), "part_weights must contain series '{series}'");
+        if self.unlocked_parts().len() < 2 { return } // no legal moves between unlocked parts
 
         let mut rng = rand::thread_rng();
 
@@ -86,14 +87,14 @@ impl Partition {
 
         for i in 0..max_iter {
             // Pick random part, weighted by frontier size - 1.
-            let src = self.random_part_weighted_by_frontier(&mut rng).unwrap();
+            let Some(src) = self.random_part_weighted_by_frontier(&mut rng) else { continue };
 
             // Pick random node on part boundary (where part size > 1)
             let candidates = self.frontiers.get(src as usize);
             let node = candidates[rng.gen_range(0..candidates.len())];
 
             // Pick random destination part (that neighbors node)
-            let dest = self.random_neighboring_part(node, &mut rng).unwrap();
+            let Some(dest) = self.random_neighboring_part(node, &mut rng) else { continue };
 
             // Collect articulation bundle (if necessary)
             let bundle =
@@ -139,7 +140,7 @@ impl Partition {
 
             if accept {
                 if bundle.is_empty() {
-                    self.move_node(node, dest, false)
+                    self.move_node(node, dest, false);
                 } else {
                     let subgraph = bundle.iter().chain(std::iter::once(&node)).copied().collect::<Vec<_>>();
                     self.move_subgraph(&subgraph, dest, false);
@@ -191,6 +192,7 @@ impl Partition {
         }
         assert!(batch_size > 0, "batch_size must be > 0");
         assert!(temp_search_batch_size > 0, "temp_search_batch_size must be > 0");
+        if self.unlocked_parts().len() < 2 { return } // no legal moves between unlocked parts
 
         let mut params = OptimizationParams {
             max_iter,
@@ -395,7 +397,9 @@ impl Partition {
         state: &mut OptimizationState<impl Rng>,
     ) -> (bool, f64) {
         // Pick random source part, weighted by frontier size
-        let src = self.random_part_weighted_by_frontier(&mut state.rng).unwrap();
+        let Some(src) = self.random_part_weighted_by_frontier(&mut state.rng) else {
+            return (false, 0.0);
+        };
 
         // Pick random node on part boundary
         let candidates = self.frontiers.get(src as usize);
@@ -465,6 +469,7 @@ impl Partition {
     ) -> f64 {
         assert!(self.parts.get(0).is_empty(), "part 0 (unassigned) must be empty");
         assert!(self.num_parts() > 2, "need at least two parts for annealing");
+        if self.unlocked_parts().len() < 2 { return init_temp } // no legal moves between unlocked parts
 
         let score = objective.compute(self);
         let mut state = OptimizationState {
@@ -500,6 +505,7 @@ impl Partition {
         assert!(self.parts.get(0).is_empty(), "part 0 (unassigned) must be empty");
         assert!(self.num_parts() > 2, "need at least two parts for annealing");
         assert!(chunk_size > 0, "chunk_size must be > 0");
+        if self.unlocked_parts().len() < 2 { return (temperature, 0.0, false) } // no legal moves between unlocked parts
 
         let score = objective.compute(self);
         let mut state = OptimizationState {
@@ -590,5 +596,33 @@ impl Partition {
             avg_prob,
             curr_prob,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::partition::partition::test_helpers::{POP, assign_columns, make_grid_partition, nodes_of};
+
+    #[test]
+    fn anneal_balance_keeps_locked_district() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(3, true);
+        let locked_before = nodes_of(&p, 3);
+
+        p.anneal_balance(POP, 500, 1.0, 0.01, 0.5);
+        assert_eq!(nodes_of(&p, 3), locked_before);
+    }
+
+    #[test]
+    fn anneal_balance_is_noop_without_two_unlocked_districts() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(1, true);
+        p.set_locked(2, true);
+        let before = p.assignments();
+
+        p.anneal_balance(POP, 100, 1.0, 0.01, 0.5);
+        assert_eq!(p.assignments(), before);
     }
 }

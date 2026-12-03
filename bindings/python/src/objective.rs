@@ -1,5 +1,5 @@
 #![allow(unsafe_op_in_unsafe_fn)]
-use pyo3::{pyclass, pymethods};
+use pyo3::{PyResult, exceptions::PyValueError, pyclass, pymethods};
 
 use crate::Metric;
 
@@ -30,10 +30,14 @@ impl Objective {
     /// ...     weights=[0.7, 0.3],
     /// ... )
     #[new]
-    pub fn new(metrics: Vec<Metric>, weights: Option<Vec<f64>>) -> Self {
+    pub fn new(metrics: Vec<Metric>, weights: Option<Vec<f64>>) -> PyResult<Self> {
+        if let Some(w) = &weights && w.len() != metrics.len() {
+            return Err(PyValueError::new_err(format!(
+                "{} weights given for {} metrics", w.len(), metrics.len())));
+        }
         let inner_metrics = metrics.into_iter().map(|m| m.inner).collect();
         let inner = openmander_core::Objective::new(inner_metrics, weights);
-        Self { inner }
+        Ok(Self { inner })
     }
 
     /// Number of metric terms in this objective.
@@ -49,9 +53,13 @@ impl Objective {
     /// Replace the current weights with a new vector.
     ///
     /// The length must match the number of metrics.
-    pub fn set_weights(&mut self, weights: Vec<f64>) {
-        // You can add validation / error propagation later if core returns Result.
+    pub fn set_weights(&mut self, weights: Vec<f64>) -> PyResult<()> {
+        if weights.len() != self.inner.num_metrics() {
+            return Err(PyValueError::new_err(format!(
+                "{} weights given for {} metrics", weights.len(), self.inner.num_metrics())));
+        }
         self.inner.set_weights(weights);
+        Ok(())
     }
 
     fn __repr__(&self) -> String { format!("{}", self.inner) }

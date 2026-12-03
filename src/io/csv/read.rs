@@ -4,7 +4,7 @@ use std::{fs::File, path::Path};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::map::{GeoId, GeoType, MapLayer};
+use crate::map::MapLayer;
 
 /// Read plan assignments from a CSV file.
 pub(crate) fn read_csv(path: &Path) -> Result<CsvTable> {
@@ -57,40 +57,27 @@ fn parse_csv_table<R: std::io::Read>(rdr: &mut csv::Reader<R>) -> Result<CsvTabl
     Ok(CsvTable { headers, rows })
 }
 
-/// Read plan assignments from a `CsvTable`.
+/// Read plan assignments from a `CsvTable`, returning a district per block in
+/// `block_layer` index order.
 ///
-/// The table should have two columns: geo_id (string) and district (u32).
-pub(crate) fn read_plan_assignments(
-    table: CsvTable,
-    block_layer: &MapLayer,
-) -> Result<Vec<(GeoId, u32)>> {
+/// The table has two columns, read by position: a geo_id or geo_id prefix, and a
+/// district. Full block geo_ids (an ordinary block-assignment file) and
+/// prefix-compressed rows are both accepted; each block takes the district of the
+/// one row matching it (overlapping rows are an error), and blocks matched by no
+/// row are unassigned (0).
+pub(crate) fn read_plan_assignments(table: CsvTable, block_layer: &MapLayer) -> Result<Vec<u32>> {
     ensure!(
         table.headers.len() >= 2,
-        "[io::csv::read] CSV must have two columns: geo_id,district"
-    );
-    ensure!(
-        table.height() == block_layer.len(),
-        "[io::csv::read] CSV has {} rows, expected {}",
-        table.height(),
-        block_layer.len()
+        "[io::csv::read] CSV must have two columns: geo_id (or geo_id prefix), district"
     );
 
-    let geo_id_col_idx = 0usize;
-    let district_col_idx = 1usize;
-
-    table.rows.iter()
+    let rows = table.rows.iter()
         .map(|row| {
-            let block_str = &row[geo_id_col_idx];
-            let district: u32 = row[district_col_idx]
-                .parse()
-                .with_context(|| format!("invalid district value: {:?}", row[district_col_idx]))?;
-            let geo_id = GeoId::new(GeoType::Block, block_str);
-            ensure!(
-                block_layer.geo_ids().contains(&geo_id),
-                "[io::csv::read] GeoId {} in CSV not found in map",
-                geo_id.id()
-            );
-            Ok((geo_id, district))
+            let district: u32 = row[1].parse()
+                .with_context(|| format!("invalid district value: {:?}", row[1]))?;
+            Ok((row[0].as_str(), district))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+
+    super::expand_assignments(&rows, block_layer.geo_ids().iter().map(|geo_id| geo_id.id()))
 }

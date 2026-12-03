@@ -57,6 +57,19 @@ impl MapLayer {
     #[allow(unused)]
     #[inline] pub(crate) fn weights(&self) -> &WeightMatrix { &self.unit_weights }
 
+    /// Get the names of all numeric data series in this layer, sorted.
+    pub fn series_names(&self) -> Vec<String> {
+        let mut names = self.unit_weights.series().into_iter().collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    /// Get the values of a numeric data series as f64, one per unit in index order.
+    #[inline]
+    pub fn series_values(&self, series: &str) -> Option<Vec<f64>> {
+        self.unit_weights.column_as_f64(series)
+    }
+
     /// Get the union of all MultiPolygons in this layer into a single MultiPolygon.
     /// Note that this can be computationally expensive for large layers.
     #[inline]

@@ -72,28 +72,29 @@ impl Partition {
         final_temp: f64,
         boundary_factor: f64,
     ) {
-        assert!(self.parts.get(0).is_empty(), "part 0 (unassigned) must be empty");
+        assert!(self.is_settled(), "part 0 (unassigned) must be empty unless it is locked");
         assert!(self.num_parts() > 2, "need at least two parts for anneal_balance");
         assert!(self.part_weights().contains(series), "part_weights must contain series '{series}'");
+        if self.unlocked_parts().len() < 2 { return } // no legal moves between unlocked parts
 
         let mut rng = rand::thread_rng();
 
         // Compute target part weight (average over all parts).
-        let part_values = (0..self.num_parts())
+        let part_values = (1..self.num_parts()) // part 0 may hold locked unassigned nodes
             .map(|part| self.part_weights().get_as_f64(series, part as usize).unwrap())
             .collect::<Vec<_>>();
         let target = part_values.iter().sum::<f64>() / (self.num_parts() - 1) as f64;
 
         for i in 0..max_iter {
             // Pick random part, weighted by frontier size - 1.
-            let src = self.random_part_weighted_by_frontier(&mut rng).unwrap();
+            let Some(src) = self.random_part_weighted_by_frontier(&mut rng) else { continue };
 
             // Pick random node on part boundary (where part size > 1)
             let candidates = self.frontiers.get(src as usize);
             let node = candidates[rng.gen_range(0..candidates.len())];
 
             // Pick random destination part (that neighbors node)
-            let dest = self.random_neighboring_part(node, &mut rng).unwrap();
+            let Some(dest) = self.random_neighboring_part(node, &mut rng) else { continue };
 
             // Collect articulation bundle (if necessary)
             let bundle =
@@ -139,7 +140,7 @@ impl Partition {
 
             if accept {
                 if bundle.is_empty() {
-                    self.move_node(node, dest, false)
+                    self.move_node(node, dest, false);
                 } else {
                     let subgraph = bundle.iter().chain(std::iter::once(&node)).copied().collect::<Vec<_>>();
                     self.move_subgraph(&subgraph, dest, false);
@@ -180,7 +181,7 @@ impl Partition {
         temp_search_batch_size: usize,
         batch_size: usize,
     ) {
-        assert!(self.parts.get(0).is_empty(), "part 0 (unassigned) must be empty");
+        assert!(self.is_settled(), "part 0 (unassigned) must be empty unless it is locked");
         assert!(self.num_parts() > 2, "need at least two parts for annealing");
         assert!(!objectives.is_empty(), "must provide at least one objective");
         assert!(phase_start_probs.len() == objectives.len(), "must provide start_prob for each phase");
@@ -191,6 +192,7 @@ impl Partition {
         }
         assert!(batch_size > 0, "batch_size must be > 0");
         assert!(temp_search_batch_size > 0, "temp_search_batch_size must be > 0");
+        if self.unlocked_parts().len() < 2 { return } // no legal moves between unlocked parts
 
         let mut params = OptimizationParams {
             max_iter,
@@ -395,7 +397,9 @@ impl Partition {
         state: &mut OptimizationState<impl Rng>,
     ) -> (bool, f64) {
         // Pick random source part, weighted by frontier size
-        let src = self.random_part_weighted_by_frontier(&mut state.rng).unwrap();
+        let Some(src) = self.random_part_weighted_by_frontier(&mut state.rng) else {
+            return (false, 0.0);
+        };
 
         // Pick random node on part boundary
         let candidates = self.frontiers.get(src as usize);
@@ -463,8 +467,9 @@ impl Partition {
         init_temp: f64,
         batch_size: usize,
     ) -> f64 {
-        assert!(self.parts.get(0).is_empty(), "part 0 (unassigned) must be empty");
+        assert!(self.is_settled(), "part 0 (unassigned) must be empty unless it is locked");
         assert!(self.num_parts() > 2, "need at least two parts for annealing");
+        if self.unlocked_parts().len() < 2 { return init_temp } // no legal moves between unlocked parts
 
         let score = objective.compute(self);
         let mut state = OptimizationState {
@@ -497,9 +502,10 @@ impl Partition {
         cooling_rate: f64,
         chunk_size: usize,
     ) -> (f64, f64, bool) {
-        assert!(self.parts.get(0).is_empty(), "part 0 (unassigned) must be empty");
+        assert!(self.is_settled(), "part 0 (unassigned) must be empty unless it is locked");
         assert!(self.num_parts() > 2, "need at least two parts for annealing");
         assert!(chunk_size > 0, "chunk_size must be > 0");
+        if self.unlocked_parts().len() < 2 { return (temperature, 0.0, false) } // no legal moves between unlocked parts
 
         let score = objective.compute(self);
         let mut state = OptimizationState {
@@ -590,5 +596,44 @@ impl Partition {
             avg_prob,
             curr_prob,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::partition::partition::test_helpers::{POP, assign_columns, assign_with_unassigned_column, make_grid_partition, nodes_of};
+
+    #[test]
+    fn anneal_balance_keeps_locked_district() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(3, true);
+        let locked_before = nodes_of(&p, 3);
+
+        p.anneal_balance(POP, 500, 1.0, 0.01, 0.5);
+        assert_eq!(nodes_of(&p, 3), locked_before);
+    }
+
+    #[test]
+    fn anneal_balance_is_noop_without_two_unlocked_districts() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(1, true);
+        p.set_locked(2, true);
+        let before = p.assignments();
+
+        p.anneal_balance(POP, 100, 1.0, 0.01, 0.5);
+        assert_eq!(p.assignments(), before);
+    }
+
+    #[test]
+    fn anneal_balance_accepts_locked_unassigned_nodes() {
+        let mut p = make_grid_partition(2);
+        assign_with_unassigned_column(&mut p);
+        p.set_locked(0, true);
+        let unassigned = nodes_of(&p, 0);
+
+        p.anneal_balance(POP, 500, 1.0, 0.01, 0.5);
+        assert_eq!(nodes_of(&p, 0), unassigned);
     }
 }

@@ -4,6 +4,7 @@ pub(crate) mod adj;
 pub(crate) mod build;
 mod boundary;
 pub(crate) mod cache;
+mod dissolve;
 mod snap;
 mod geom;
 mod simplify;

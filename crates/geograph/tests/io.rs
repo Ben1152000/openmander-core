@@ -85,7 +85,7 @@ fn round_trip_preserves_geometry_cache() {
 #[test]
 fn invalid_magic_returns_error() {
     let mut buf = b"WXYZ\x01\x00\x00\x00".to_vec();
-    buf.extend(std::iter::repeat(0u8).take(64));
+    buf.extend(std::iter::repeat_n(0u8, 64));
     match geograph::io::read(&mut buf.as_slice()) {
         Err(geograph::io::IoError::InvalidMagic) => {}
         Err(e) => panic!("expected InvalidMagic, got {:?}", e),

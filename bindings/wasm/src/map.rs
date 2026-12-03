@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use js_sys::{Float64Array, Uint32Array};
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 
 use crate::common::*;
@@ -97,7 +98,42 @@ impl WasmMap {
         serde_json::to_string(&map).map_err(|e| js_err(format!("geo_id_index_json: {e}")))
     }
 
+    /// Names of all numeric data series in a layer (sorted), as a JS string array.
+    pub fn series_names(&self, layer: Option<String>) -> Result<JsValue, JsValue> {
+        let lyr = self.layer(layer)?;
+        serde_wasm_bindgen::to_value(&lyr.series_names()).map_err(|e| e.into())
+    }
+
+    /// Values of one data series for every unit in a layer, in index order.
+    /// Returns `undefined` if the series does not exist.
+    pub fn column(&self, layer: Option<String>, series: String) -> Result<Option<Float64Array>, JsValue> {
+        let lyr = self.layer(layer)?;
+        Ok(lyr.series_values(&series).map(|values| Float64Array::from(values.as_slice())))
+    }
+
+    /// Human-readable unit names for a layer, in index order, as a JS string array.
+    pub fn unit_names(&self, layer: Option<String>) -> Result<JsValue, JsValue> {
+        let lyr = self.layer(layer)?;
+        serde_wasm_bindgen::to_value(lyr.unit_names()).map_err(|e| e.into())
+    }
+
+    /// For each unit in `child`, the index of its parent unit in `parent`
+    /// (0xFFFFFFFF if none).
+    pub fn parent_indices(&self, child: String, parent: String) -> Result<Uint32Array, JsValue> {
+        let child = parse_layer(Some(child)).map_err(js_err)?;
+        let parent = parse_layer(Some(parent)).map_err(js_err)?;
+        let indices = self.inner.parent_indices(child, parent).map_err(js_err)?;
+        Ok(Uint32Array::from(indices.as_slice()))
+    }
+
     /// Expose the internal Arc<Map> to create plans.
     /// (Not exported to JS; used by WasmPlan::new)
     pub(crate) fn inner_arc(&self) -> Arc<openmander_core::Map> { self.inner.clone() }
+
+    /// Look up a layer by name (default "block"), erroring if it is absent.
+    fn layer(&self, layer: Option<String>) -> Result<&openmander_core::MapLayer, JsValue> {
+        let ty = parse_layer(layer).map_err(js_err)?;
+        self.inner.layer(ty)
+            .ok_or_else(|| js_err(format!("Layer {:?} is not present in this map/pack.", ty.to_str())))
+    }
 }

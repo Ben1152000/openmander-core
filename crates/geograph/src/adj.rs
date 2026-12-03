@@ -64,7 +64,7 @@ impl AdjacencyMatrix {
         // Drop any triple involving EXTERIOR.
         triples.retain(|&(u, v, _)| u != UnitId::EXTERIOR && v != UnitId::EXTERIOR);
         // Sort by (row, col) so we can merge duplicates.
-        triples.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        triples.sort_unstable_by_key(|a| (a.0, a.1));
 
         // Merge duplicates: sum weights for identical (row, col).
         let mut merged: Vec<(UnitId, UnitId, f64)> = Vec::with_capacity(triples.len());

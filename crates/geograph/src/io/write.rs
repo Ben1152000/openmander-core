@@ -67,8 +67,7 @@ pub fn write(region: &Region, writer: &mut impl Write) -> Result<(), IoError> {
     }
 
     // ---- FaceToUnit ----
-    for f in 0..num_faces as usize {
-        let uid = region.face_to_unit[f];
+    for &uid in &region.face_to_unit[..num_faces as usize] {
         use crate::unit::UnitId;
         write_u32(writer, if uid == UnitId::EXTERIOR { NONE_U32 } else { uid.0 })?;
     }

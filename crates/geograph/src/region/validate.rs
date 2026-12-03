@@ -63,10 +63,10 @@ impl Region {
         }
 
         // Non-negative areas.
-        for u in 0..self.num_units() {
-            if self.area[u] < 0.0 {
+        for (u, &area) in self.area[..self.num_units()].iter().enumerate() {
+            if area < 0.0 {
                 return Err(RegionError::ValidationError(
-                    format!("unit {u}: negative area {}", self.area[u]),
+                    format!("unit {u}: negative area {area}"),
                 ));
             }
         }

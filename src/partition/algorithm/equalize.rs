@@ -361,7 +361,7 @@ impl Partition {
         println!();
 
         // ---- Tree edge table ------------------------------------------------
-        println!("{:<4}  {:<12}  {:<14}  {}", "ei", "edge", "direction", "people to move");
+        println!("{:<4}  {:<12}  {:<14}  people to move", "ei", "edge", "direction");
         println!("{}", "-".repeat(52));
         for &ei in &tree.tree_edges {
             let e     = &graph.edges[ei];
@@ -372,7 +372,7 @@ impl Partition {
             // same sign (direction), so we look at the first non-zero value.
             let all_nonneg = flows.iter().all(|&f| f >= 0);
             let (from, to, amounts): (u32, u32, Vec<i64>) = if all_nonneg {
-                (e.a, e.b, flows.iter().copied().collect())
+                (e.a, e.b, flows.to_vec())
             } else {
                 (e.b, e.a, flows.iter().map(|&f| -f).collect())
             };
@@ -650,7 +650,7 @@ impl Partition {
 
         // Determine the maximum required flow magnitude for this edge,
         // so we know how many candidates are needed.
-        let max_flow: u64 = flows.iter().map(|f| f.unsigned_abs() as u64).max().unwrap_or(0);
+        let max_flow: u64 = flows.iter().map(|f| f.unsigned_abs()).max().unwrap_or(0);
 
         let candidates_a = self.build_candidates(series, &raw_a, e_a, e_b, max_flow);
         let candidates_b = self.build_candidates(series, &raw_b, e_b, e_a, max_flow);
@@ -679,6 +679,7 @@ impl Partition {
     /// `max_k` is the maximum graph-distance from the immediate frontier to
     /// include.  Start with max_k = 1 (immediate frontier only) and increase
     /// only if the ILP finds no solution at the current radius.
+    #[allow(dead_code)]
     fn enumerate_transferable_regions(
         &mut self,
         from: u32,
@@ -787,16 +788,15 @@ impl Partition {
 
             for r_a in candidates_a.iter().filter(|r| r.population > 0) {
                 let need_b = r_a.population as i64 - target_flow;
-                if need_b > 0 {
-                    if let Some(&bi) = b_by_pop.get(&(need_b as u64)) {
-                        let r_b = &candidates_b[bi];
-                        // Each block individually passed check_node_contiguity, so no
-                        // further collective check is needed for single-block-per-side moves.
-                        return Some(vec![
-                            Transfer { from: a, to: b, nodes: r_a.nodes.clone() },
-                            Transfer { from: b, to: a, nodes: r_b.nodes.clone() },
-                        ]);
-                    }
+                if need_b > 0
+                    && let Some(&bi) = b_by_pop.get(&(need_b as u64)) {
+                    let r_b = &candidates_b[bi];
+                    // Each block individually passed check_node_contiguity, so no
+                    // further collective check is needed for single-block-per-side moves.
+                    return Some(vec![
+                        Transfer { from: a, to: b, nodes: r_a.nodes.clone() },
+                        Transfer { from: b, to: a, nodes: r_b.nodes.clone() },
+                    ]);
                 }
             }
         }
@@ -1379,8 +1379,8 @@ fn children_can_sum(child_eids: &[usize], feasible_k: &[Vec<usize>], target: usi
         let fk = &feasible_k[ei];
         if fk.is_empty() { return false; }
         let mut next = vec![false; target + 1];
-        for s in 0..=target {
-            if !reachable[s] { continue; }
+        for (s, &ok) in reachable.iter().enumerate() {
+            if !ok { continue; }
             for &k in fk {
                 let ns = s + k;
                 if ns <= target { next[ns] = true; }

@@ -290,6 +290,10 @@ impl<'a, C> Iterator for VertexStar<'a, C> {
 mod tests {
     use super::*;
 
+    /// Test fixture: a DCEL plus its vertices, face(s), and half-edges.
+    type Fixture<const V: usize, F, const H: usize> =
+        (Dcel<(f64, f64)>, [VertexId; V], F, [HalfEdgeId; H]);
+
     // -----------------------------------------------------------------------
     // Fixtures
     // -----------------------------------------------------------------------
@@ -305,7 +309,7 @@ mod tests {
     ///
     /// Inner cycle (CCW): ab → bc → ca
     /// Outer cycle (CW):  ba → ac → cb
-    fn make_triangle() -> (Dcel<(f64, f64)>, [VertexId; 3], FaceId, [HalfEdgeId; 6]) {
+    fn make_triangle() -> Fixture<3, FaceId, 6> {
         let mut d = Dcel::new();
         let a = d.add_vertex((0.0, 0.0));
         let b = d.add_vertex((1.0, 0.0));
@@ -331,7 +335,7 @@ mod tests {
     ///
     /// Inner cycle (CCW): ab → bc → cd → da
     /// Outer cycle (CW):  ba → ad → dc → cb
-    fn make_square() -> (Dcel<(f64, f64)>, [VertexId; 4], FaceId, [HalfEdgeId; 8]) {
+    fn make_square() -> Fixture<4, FaceId, 8> {
         let mut d = Dcel::new();
         let a = d.add_vertex((0.0, 1.0));
         let b = d.add_vertex((1.0, 1.0));
@@ -367,7 +371,7 @@ mod tests {
     /// Inner faces (CCW triangles):
     ///   f1 = o→e→n (NE), f2 = o→n→w (NW), f3 = o→w→s (SW), f4 = o→s→e (SE)
     /// Outer face: ne → es → sw → wn (quad, CCW from outside)
-    fn make_wheel() -> (Dcel<(f64, f64)>, [VertexId; 5], [FaceId; 4], [HalfEdgeId; 16]) {
+    fn make_wheel() -> Fixture<5, [FaceId; 4], 16> {
         let mut d = Dcel::new();
         let o = d.add_vertex(( 0.0,  0.0)); // center
         let n = d.add_vertex(( 0.0,  1.0)); // north
@@ -436,7 +440,7 @@ mod tests {
     ///
     /// C's outer boundary (CCW): ab → bc → ca
     /// C's hole  boundary (CW around hole): rq → qp → pr
-    fn make_nested() -> (Dcel<(f64, f64)>, [VertexId; 6], [FaceId; 2], [HalfEdgeId; 12]) {
+    fn make_nested() -> Fixture<6, [FaceId; 2], 12> {
         let mut d = Dcel::new();
         // Outer triangle (CCW)
         let a = d.add_vertex(( 0.0,  2.0));

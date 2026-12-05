@@ -429,9 +429,7 @@ Built-in sources live in `src/map/sources/` (`download` feature, native only):
 `BlockSource::{Dra, RdhBlock, Csv}` load Dave's Redistricting block CSVs (downloaded into a
 cache, `~/.cache/openmander/sources` or `$OPENMANDER_CACHE`; `refresh` re-downloads when the
 server's `Last-Modified`/`ETag` changes), Redistricting Data Hub block-disaggregated election
-files (a local `path`, or an `rdh_file` name downloaded through the RDH API with
-`RDH_USERNAME`/`RDH_PASSWORD` from the environment and cached under `<cache>/rdh/`; the login
-is never logged or stored; candidate columns summed into `E_<YY>_<OFFICE>_{Dem,Rep,Total}`), and generic
+files (local; candidate columns summed into `E_<YY>_<OFFICE>_{Dem,Rep,Total}`), and generic
 CSVs. `Map::add_source` / `Map::apply_sources` feed them to `add_block_data`;
 `BlockSource::load_spec` reads the TOML specs in `tools/sources/` (`extends` + `[[source]]`).
 `build_pack(state, path, has_vtd, sources, verbose)` applies `sources` after the geometry

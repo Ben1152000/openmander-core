@@ -7,7 +7,7 @@
 
 use std::{fs::File, io::Write, path::{Path, PathBuf}, time::Duration};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use reqwest::{blocking::{Client, Response}, header};
 use sha2::{Digest, Sha256};
 
@@ -94,122 +94,6 @@ pub(crate) fn fetch(url: &str, subdir: &str, opts: &SourceOptions) -> Result<Pat
     Ok(dest)
 }
 
-const RDH_API_FILE: &str = "https://redistrictingdatahub.org/wp-json/download/file/";
-const RDH_USER_VAR: &str = "RDH_USERNAME";
-const RDH_PASS_VAR: &str = "RDH_PASSWORD";
-
-/// Return a local copy of the Redistricting Data Hub file `file` (e.g.
-/// `"de_2024_gen_2020_blocks_csv.zip"`), cached under `<cache root>/rdh/`.
-///
-/// If it is not cached (or `opts.refresh` is set and a login is available) it is
-/// downloaded through the RDH API, which takes the account's username and password as
-/// query parameters and needs an account approved for API access. They are read from
-/// `RDH_USERNAME` / `RDH_PASSWORD` and are never printed, logged, cached, or put in
-/// error messages: request errors are reported without their URL.
-pub(crate) fn fetch_rdh(file: &str, opts: &SourceOptions) -> Result<PathBuf> {
-    if file.is_empty() || file.contains('/') || file.contains('\\') || file.starts_with('.') {
-        bail!("rdh_file must be a bare RDH file name, got {file:?}");
-    }
-    let dest = cache_root(opts)?.join("rdh").join(file);
-    let login = match (std::env::var(RDH_USER_VAR), std::env::var(RDH_PASS_VAR)) {
-        (Ok(u), Ok(p)) if !u.is_empty() && !p.is_empty() => Some((u, p)),
-        _ => None,
-    };
-
-    if dest.exists() && (!opts.refresh || login.is_none()) {
-        if opts.refresh {
-            eprintln!("[sources] {RDH_USER_VAR}/{RDH_PASS_VAR} not set; using cached {}", dest.display());
-        } else if opts.verbose > 0 {
-            eprintln!("[sources] cached: {}", dest.display());
-        }
-        return Ok(dest);
-    }
-    let Some((user, pass)) = login else {
-        bail!(
-            "RDH file {file} is not cached and {RDH_USER_VAR}/{RDH_PASS_VAR} are not set. \
-             Either set them (the account needs RDH API access) or download {file} from \
-             redistrictingdatahub.org yourself and put it at {}",
-            dest.display()
-        );
-    };
-
-    eprintln!("[sources] downloading {file} from the Redistricting Data Hub API");
-    let dir = dest.parent().expect("cache path has a parent");
-    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-
-    // `without_url` keeps the credential-bearing query string out of error messages.
-    let mut resp = client()?
-        .get(format!("{RDH_API_FILE}{file}"))
-        .query(&[("username", user.as_str()), ("password", pass.as_str())])
-        .send()
-        .map_err(|e| anyhow!("RDH download of {file} failed: {}", e.without_url()))?;
-
-    // Read the start of the body first, so a non-file answer (an error message, a login
-    // page) can be reported instead of saved.
-    let mut head = Vec::with_capacity(4096);
-    {
-        use std::io::Read;
-        (&mut resp).take(4096).read_to_end(&mut head)
-            .map_err(|e| anyhow!("RDH download of {file} failed while reading: {e}"))?;
-    }
-    let status = resp.status();
-    let looks_right = if file.to_ascii_lowercase().ends_with(".zip") {
-        head.starts_with(b"PK")
-    } else {
-        !head.is_empty()
-    };
-    if !status.is_success() || !looks_right {
-        let content_type = resp.headers().get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
-        // The final URL after redirects, without its query string (which may hold the login
-        // or a signed token).
-        let final_url = { let u = resp.url(); format!("{}{}", u.host_str().unwrap_or(""), u.path()) };
-        let snippet = redact(&String::from_utf8_lossy(&head), &[&user, &pass]);
-        let snippet: String = snippet.chars()
-            .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
-            .take(500).collect();
-        if snippet.contains("rest_cannot_access") || snippet.contains("Not authorized") {
-            bail!(
-                "RDH refused the download of {file} (\"Not authorized\"): the username/password \
-                 was rejected, or the account is not a designated RDH API user yet (email \
-                 info@redistrictingdatahub.org to request API access). Until then, download \
-                 {file} from redistrictingdatahub.org and put it at {}",
-                dest.display()
-            );
-        }
-        bail!(
-            "RDH did not return {file} (HTTP {status}, content type {content_type}, from {final_url}). \
-             This usually means the file name is wrong, the login was rejected, or the account \
-             does not have RDH API access yet. Response starts with:\n{}",
-            snippet.trim()
-        );
-    }
-    drop((user, pass));
-
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).context("create temp file")?;
-    tmp.write_all(&head)?;
-    std::io::copy(&mut resp, &mut tmp)
-        .map_err(|e| anyhow!("RDH download of {file} failed while reading: {e}"))?;
-    tmp.as_file().sync_all().ok();
-    tmp.persist(&dest).with_context(|| format!("write {}", dest.display()))?;
-    Ok(dest)
-}
-
-/// Replace every occurrence of each secret (raw and URL-encoded) in `text` with `***`.
-fn redact(text: &str, secrets: &[&str]) -> String {
-    let mut out = text.to_string();
-    for &secret in secrets {
-        if secret.is_empty() { continue }
-        let encoded: String = reqwest::Url::parse_with_params("http://x/", &[("v", secret)])
-            .ok().and_then(|u| u.query().map(|q| q.trim_start_matches("v=").to_string()))
-            .unwrap_or_default();
-        for form in [secret.to_string(), encoded.clone(), encoded.replace('+', "%20")] {
-            if !form.is_empty() { out = out.replace(&form, "***") }
-        }
-    }
-    out
-}
-
 /// SHA-256 of a file, hex encoded.
 pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
@@ -266,15 +150,4 @@ pub(crate) fn with_csv_reader<T>(
     };
     let mut entry = archive.by_name(&name)?;
     f(&mut entry)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn redact_hides_raw_and_encoded_secrets() {
-        let text = "user=me@x.org pass=a b&c url=?username=me%40x.org&password=a+b%26c or a%20b%26c";
-        let out = super::redact(text, &["me@x.org", "a b&c"]);
-        assert!(!out.contains("me@x.org") && !out.contains("me%40x.org"), "{out}");
-        assert!(!out.contains("a b&c") && !out.contains("a+b%26c") && !out.contains("a%20b%26c"), "{out}");
-    }
 }

@@ -13,5 +13,5 @@ ignore/
 profile.json.gz
 __pycache__/
 
-# Local secrets (RDH_USERNAME / RDH_PASSWORD)
+# Local secrets
 .env

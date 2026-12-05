@@ -168,6 +168,15 @@ pub(crate) fn fetch_rdh(file: &str, opts: &SourceOptions) -> Result<PathBuf> {
         let snippet: String = snippet.chars()
             .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
             .take(500).collect();
+        if snippet.contains("rest_cannot_access") || snippet.contains("Not authorized") {
+            bail!(
+                "RDH refused the download of {file} (\"Not authorized\"): the username/password \
+                 was rejected, or the account is not a designated RDH API user yet (email \
+                 info@redistrictingdatahub.org to request API access). Until then, download \
+                 {file} from redistrictingdatahub.org and put it at {}",
+                dest.display()
+            );
+        }
         bail!(
             "RDH did not return {file} (HTTP {status}, content type {content_type}, from {final_url}). \
              This usually means the file name is wrong, the login was rejected, or the account \

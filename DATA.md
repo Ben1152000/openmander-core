@@ -425,10 +425,16 @@ index. Same-named series are replaced; `Map::drop_series` removes series. Geomet
 be neither replaced nor dropped. `Map::write_data_to_pack` then rewrites only `data/*` and the
 manifest of an existing pack, so swapping data never rebuilds region files or PMTiles.
 
-The pack tools drive this from per-state source specs (`tools/sources/default.toml`,
-`tools/sources/states/<ST>.toml`; adapters for Dave's Redistricting, Redistricting Data Hub
-block files, and generic CSVs). `tools/refresh_data.py <ST>` re-applies a state's spec to an
-existing pack.
+Built-in sources live in `src/map/sources/` (`download` feature, native only):
+`BlockSource::{Dra, RdhBlock, Csv}` load Dave's Redistricting block CSVs (downloaded into a
+cache, `~/.cache/openmander/sources` or `$OPENMANDER_CACHE`; `refresh` re-downloads when the
+server's `Last-Modified`/`ETag` changes), Redistricting Data Hub block-disaggregated election
+files (local; candidate columns summed into `E_<YY>_<OFFICE>_{Dem,Rep,Total}`), and generic
+CSVs. `Map::add_source` / `Map::apply_sources` feed them to `add_block_data`;
+`BlockSource::load_spec` reads the TOML specs in `tools/sources/` (`extends` + `[[source]]`).
+`build_pack(state, path, has_vtd, sources, verbose)` applies `sources` after the geometry
+build (`BlockSource::defaults()` = Dave's Redistricting v06). `tools/refresh_data.py <ST>`
+re-applies a state's spec to an existing pack.
 
 ### 3.2 Tabular data — CSV (`src/io/csv/pack.rs`)
 

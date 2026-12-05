@@ -47,6 +47,10 @@ pub use map::{
 pub use map::{build_pack, download_file, download_pack};
 
 #[doc(inline)]
+#[cfg(feature = "download")]
+pub use map::sources::{self, BlockSource, DraDataset, SourceOptions};
+
+#[doc(inline)]
 pub use plan::{Plan};
 
 #[doc(inline)]

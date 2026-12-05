@@ -14,6 +14,27 @@ pub struct Map {
 impl Map {
     #[inline] pub(crate) fn inner_arc(&self) -> Arc<openmander_core::Map> { self.inner.clone() }
 
+    fn run_sources<'py>(
+        &mut self,
+        py: Python<'py>,
+        sources: &[openmander_core::BlockSource],
+        reset: bool,
+        cache_dir: Option<&str>,
+        refresh: bool,
+        verbose: u8,
+    ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        let opts = crate::sources::options(cache_dir, refresh, verbose);
+        let map = self.inner_mut()?;
+        let reports = py.allow_threads(|| map.apply_sources(sources, reset, &opts))
+            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let out = pyo3::types::PyList::empty_bound(py);
+        for r in &reports {
+            use pyo3::types::PyListMethods;
+            out.append(report_to_dict(py, r)?)?;
+        }
+        Ok(out)
+    }
+
     /// Mutable access to the map; fails while a Plan still holds it.
     fn inner_mut(&mut self) -> PyResult<&mut openmander_core::Map> {
         Arc::get_mut(&mut self.inner).ok_or_else(|| PyRuntimeError::new_err(
@@ -50,7 +71,7 @@ fn source_from_dict(source: Option<&Bound<'_, PyDict>>) -> PyResult<Option<openm
     }))
 }
 
-fn report_to_dict<'py>(py: Python<'py>, r: &openmander_core::AddBlockDataReport) -> PyResult<Bound<'py, PyDict>> {
+pub(crate) fn report_to_dict<'py>(py: Python<'py>, r: &openmander_core::AddBlockDataReport) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new_bound(py);
     d.set_item("matched_rows", r.matched_rows)?;
     d.set_item("unmatched_rows", r.unmatched_rows)?;
@@ -299,6 +320,107 @@ impl Map {
         let report = map.add_block_data(&data, source)
             .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         report_to_dict(py, &report)
+    }
+
+    /// Add Dave's Redistricting block data for this map's state (downloaded once into
+    /// the source cache).
+    ///
+    /// Parameters
+    /// ----------
+    /// dataset : str, optional
+    ///     "demographic" or "election"; None adds both (demographics first).
+    /// version : str, default "v06"
+    /// refresh : bool, default False
+    ///     Re-download a cached file if the server's copy has changed.
+    /// cache_dir : str, optional
+    ///     Cache root (default ``$OPENMANDER_CACHE`` or ``~/.cache/openmander/sources``).
+    ///
+    /// Returns a report dict (one dataset) or a list of them (``dataset=None``).
+    #[pyo3(signature = (dataset=None, version="v06", refresh=false, cache_dir=None, verbose=0))]
+    pub fn add_dra_data<'py>(
+        &mut self,
+        py: Python<'py>,
+        dataset: Option<&str>,
+        version: &str,
+        refresh: bool,
+        cache_dir: Option<&str>,
+        verbose: u8,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        use openmander_core::{BlockSource, DraDataset};
+        let datasets: Vec<DraDataset> = match dataset {
+            Some(d) => vec![d.parse::<DraDataset>().map_err(|e| PyValueError::new_err(e.to_string()))?],
+            None => DraDataset::ALL.to_vec(),
+        };
+        let sources: Vec<BlockSource> = datasets.iter()
+            .map(|&dataset| BlockSource::Dra { dataset, version: version.to_string() })
+            .collect();
+        let reports = self.run_sources(py, &sources, false, cache_dir, refresh, verbose)?;
+        if dataset.is_some() { Ok(reports.get_item(0)?) } else { Ok(reports.into_any()) }
+    }
+
+    /// Add Redistricting Data Hub election results disaggregated to 2020 blocks, from a
+    /// downloaded CSV or zip. Candidates become ``E_<YY>_<OFFICE>_{Dem,Rep,Total}``;
+    /// all US House districts combine into ``CONG``.
+    ///
+    /// Parameters
+    /// ----------
+    /// path : str
+    /// year : int, optional
+    ///     Election year; needed only if the file's columns don't settle it.
+    /// offices : dict[str, str], optional
+    ///     Extra RDH office code -> openmander office name (e.g. {"JUS": "SCJ"}).
+    /// id_col : str, default "GEOID20"
+    /// member : str, optional
+    ///     CSV inside the zip, if it has several.
+    /// version, note : str, optional
+    ///     Provenance recorded in the manifest.
+    #[pyo3(signature = (path, year=None, offices=None, id_col="GEOID20", member=None, version=None, note=None, verbose=0))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rdh_data<'py>(
+        &mut self,
+        py: Python<'py>,
+        path: &str,
+        year: Option<u16>,
+        offices: Option<std::collections::BTreeMap<String, String>>,
+        id_col: &str,
+        member: Option<String>,
+        version: Option<String>,
+        note: Option<String>,
+        verbose: u8,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let source = openmander_core::BlockSource::RdhBlock {
+            path: path.into(), member, id_col: id_col.to_string(), year,
+            offices: offices.unwrap_or_default(), version, note,
+        };
+        let reports = self.run_sources(py, &[source], false, None, false, verbose)?;
+        reports.get_item(0)
+    }
+
+    /// Add sources given as dicts (the keys of the TOML spec files, e.g.
+    /// ``{"adapter": "dra", "dataset": "election"}``), in order.
+    ///
+    /// Parameters
+    /// ----------
+    /// sources : list[dict] | dict
+    /// reset : bool, default False
+    ///     Drop every non-geometry series first, so the result depends only on ``sources``.
+    /// refresh : bool, default False
+    ///     Re-download cached files whose server copy has changed.
+    /// cache_dir : str, optional
+    ///
+    /// Returns a list of report dicts, one per source.
+    #[pyo3(signature = (sources, reset=false, refresh=false, cache_dir=None, verbose=0))]
+    pub fn apply_sources<'py>(
+        &mut self,
+        py: Python<'py>,
+        sources: &Bound<'py, PyAny>,
+        reset: bool,
+        refresh: bool,
+        cache_dir: Option<&str>,
+        verbose: u8,
+    ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        let sources = crate::sources::sources_from_py(sources)?;
+        self.run_sources(py, &sources, reset, cache_dir, refresh, verbose)
     }
 
     /// Remove data series from every layer, by exact name and/or name prefix.

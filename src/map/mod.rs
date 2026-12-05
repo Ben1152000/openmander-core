@@ -8,6 +8,8 @@ mod map;
 mod parent;
 mod util;
 pub mod pack;
+#[cfg(feature = "download")]
+pub mod sources;
 
 pub use data::{AddBlockDataReport, BlockData, DataSource, GEOMETRY_SERIES};
 pub use geo_id::GeoId;

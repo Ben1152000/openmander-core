@@ -9,10 +9,11 @@ state's sources in order, then rewrites only the data tables and manifest of bot
 
 Usage:
     python refresh_data.py ST [ST ...] [--verbose] [--no-split] [--split-size=MB] [--dry-run]
-                           [--packs-root=DIR]
+                           [--packs-root=DIR] [--refresh]
 
     --dry-run         apply the sources and print the resulting series, but write nothing
     --packs-root=DIR  packs directory (default: packs/ next to tools/)
+    --refresh         re-download cached source files whose server copy has changed
 """
 
 import sys
@@ -21,12 +22,11 @@ from pathlib import Path
 
 import openmander
 
-from build_pack import DATA_DIR, split_large_files
-from sources import apply_sources, spec_path
+from build_pack import DATA_DIR, apply_state_sources, spec_path, split_large_files
 
 
 def refresh_state(state: str, *, packs_root: Path, verbose: bool, do_split: bool,
-                  split_size_mb: int, dry_run: bool) -> None:
+                  split_size_mb: int, dry_run: bool, refresh: bool = False) -> None:
     state_dir = packs_root / state
     pack_dir = state_dir / f"{state}_2020_pack"
     webpack_dir = state_dir / f"{state}_2020_webpack"
@@ -37,7 +37,7 @@ def refresh_state(state: str, *, packs_root: Path, verbose: bool, do_split: bool
     mp = openmander.Map(str(pack_dir))
     before = set(mp.series("block"))
 
-    apply_sources(mp, state, reset=True, verbose=verbose)
+    apply_state_sources(mp, state, reset=True, refresh=refresh, verbose=verbose)
 
     after = set(mp.series("block"))
     print(f"[{state}] series: {len(before)} -> {len(after)} "
@@ -83,6 +83,7 @@ def main():
                 do_split="--no-split" not in flags,
                 split_size_mb=split_size_mb,
                 dry_run="--dry-run" in flags,
+                refresh="--refresh" in flags,
             )
         except Exception as e:
             print(f"[{state}] ERROR: {e}")

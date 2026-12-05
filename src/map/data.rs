@@ -86,6 +86,19 @@ impl BlockData {
     #[inline] pub fn len(&self) -> usize { self.geo_ids.len() }
     #[inline] pub fn is_empty(&self) -> bool { self.geo_ids.is_empty() }
 
+    /// Block GEOIDs, one per row.
+    #[inline] pub fn geo_ids(&self) -> &[String] { &self.geo_ids }
+
+    /// Values of an integer column.
+    pub fn int_column(&self, name: &str) -> Option<&[i32]> {
+        self.int_cols.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_slice())
+    }
+
+    /// Values of a float column.
+    pub fn f64_column(&self, name: &str) -> Option<&[f64]> {
+        self.f64_cols.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_slice())
+    }
+
     /// Names of all columns, integer columns first.
     pub fn series_names(&self) -> Vec<String> {
         self.int_cols.iter().map(|(n, _)| n.clone())

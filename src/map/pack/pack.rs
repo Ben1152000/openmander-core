@@ -12,12 +12,9 @@ use anyhow::{Context, anyhow};
 use crate::map::{Map, util};
 
 #[cfg(feature = "download")]
-use super::download::{
-    DRA_DEFAULT_VERSION, DraDataset, cleanup_download_dir, download_big_file, download_data,
-    download_dra_block_data,
-};
+use super::download::{cleanup_download_dir, download_big_file, download_data};
 #[cfg(feature = "download")]
-use crate::map::{BlockData, DataSource};
+use crate::map::sources::{BlockSource, SourceOptions};
 
 /// Lightweight existence check for a remote file.
 /// Returns Ok(true) if it exists, Ok(false) if it's 404/410, Err(_) otherwise.
@@ -54,15 +51,14 @@ pub(crate) fn remote_file_exists(url: &str) -> Result<bool> {
     }
 }
 
-/// Download the geometry inputs for a state, build the map pack, and write it to a new
-/// directory `<STATE>_2020_pack` in `path`. Returns the path to the new pack directory.
+/// Download the geometry inputs for a state, build the map pack, add `sources`, and write
+/// it to a new directory `<STATE>_2020_pack` in `path`. Returns the pack directory.
 ///
-/// The build itself uses geometry only. When `include_data` is true the default block
-/// data (Dave's Redistricting demographics and elections) is then added through the
-/// same [`Map::add_block_data`] step any other source uses; pass `false` to get a
-/// geometry-only pack and add data yourself.
+/// The build itself uses geometry only. `sources` are then added in order through
+/// [`Map::add_source`]; pass [`BlockSource::defaults`] for Dave's Redistricting
+/// demographics + elections, or an empty slice for a geometry-only pack.
 #[cfg(feature = "download")]
-pub fn build_pack(state_code: &str, path: &Path, has_vtd: bool, include_data: bool, verbose: u8) -> Result<PathBuf> {
+pub fn build_pack(state_code: &str, path: &Path, has_vtd: bool, sources: &[BlockSource], verbose: u8) -> Result<PathBuf> {
     let state_code = state_code.to_ascii_uppercase();
     util::require_dir_exists(path)?;
 
@@ -78,26 +74,8 @@ pub fn build_pack(state_code: &str, path: &Path, has_vtd: bool, include_data: bo
     let mut map = Map::build_pack(&download_dir, &state_code, fips, has_vtd, verbose)?;
     if verbose > 0 { eprintln!("Built geometry for {state_code}"); }
 
-    if include_data {
-        for dataset in [DraDataset::Demographic, DraDataset::Election] {
-            let csv = download_dra_block_data(&download_dir, &state_code, dataset, DRA_DEFAULT_VERSION, verbose)?;
-            let data = BlockData::read_csv(&csv.csv_path, "GEOID")?;
-            let report = map.add_block_data(&data, Some(DataSource {
-                name: dataset.source_name().to_string(),
-                version: Some(DRA_DEFAULT_VERSION.to_string()),
-                url: Some(csv.url),
-                sha256: Some(csv.sha256),
-                ..Default::default()
-            }))?;
-            if verbose > 0 {
-                eprintln!(
-                    "[build_pack] added {} series from {} ({} rows matched, {} unmatched)",
-                    report.added.len() + report.replaced.len(), dataset.source_name(),
-                    report.matched_rows, report.unmatched_rows,
-                );
-            }
-        }
-    }
+    let opts = SourceOptions { verbose, ..Default::default() };
+    map.apply_sources(sources, false, &opts)?;
 
     map.write_to_pack(&pack_dir)?;
     if verbose > 0 { eprintln!("Wrote pack to {}", pack_dir.display()); }
@@ -128,7 +106,7 @@ pub fn download_pack(state_code: &str, path: &Path, verbose: u8) -> Result<PathB
     let pack_url = format!("https://media.githubusercontent.com/media/Ben1152000/openmander-data/master/packs/{state_code}/{pack_name}.zip");
     if !remote_file_exists(&pack_url)? {
         if verbose > 0 { eprintln!("No prebuilt pack found for {state_code}, building locally..."); }
-        return build_pack(&state_code, path, true, true, verbose)
+        return build_pack(&state_code, path, true, &BlockSource::defaults(), verbose)
     }
 
     let zip_path = path.join(format!("{pack_name}.zip"));

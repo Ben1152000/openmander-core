@@ -32,12 +32,31 @@ from pathlib import Path
 
 import openmander
 
-from sources import apply_sources, spec_path
-
 # repo root (one level above this tools/ directory); packs/ lives here
 DATA_DIR = Path(__file__).parent.parent
 
 CHUNK_SIZE = 50 * 1024 * 1024  # 50 MiB
+
+# Block-data source specs: sources/states/<ST>.toml, else sources/default.toml.
+SOURCES_DIR = Path(__file__).parent / "sources"
+
+
+def spec_path(state_code: str) -> Path:
+    """The source spec that applies to a state."""
+    state_file = SOURCES_DIR / "states" / f"{state_code.upper()}.toml"
+    return state_file if state_file.exists() else SOURCES_DIR / "default.toml"
+
+
+def apply_state_sources(mp, state_code: str, *, reset: bool, refresh: bool = False,
+                        verbose: bool = False) -> None:
+    """Apply a state's source spec to an openmander.Map in place."""
+    sources = openmander.load_source_spec(str(spec_path(state_code)))
+    reports = mp.apply_sources(sources, reset=reset, refresh=refresh, verbose=int(verbose))
+    for src, r in zip(sources, reports):
+        label = " ".join(str(v) for k, v in src.items() if k in ("adapter", "dataset", "version", "name", "path"))
+        print(f"  {label}: +{len(r['added'])} new, {len(r['replaced'])} replaced series; "
+              f"{r['matched_rows']} rows matched, {r['unmatched_rows']} unmatched, "
+              f"{r['blocks_without_data']} blocks without data")
 
 
 def split_large_files(pack_dir: Path, chunk_size: int = CHUNK_SIZE) -> None:
@@ -116,7 +135,7 @@ def build_pack_for_state(
             state_code,
             path=str(state_dir),
             has_vtd=has_vtd,
-            include_data=False,
+            sources=[],
             verbose=verbose,
         )
         print(f"  Built geometry-only pack at {result_path}")
@@ -130,7 +149,7 @@ def build_pack_for_state(
     # Block data: applied to a fresh geometry build, or re-applied on request.
     if built_geometry or refresh_data:
         print(f"\n[Step 1b] Adding block data from {spec_path(state_code)}...")
-        apply_sources(map_original, state_code, reset=not built_geometry, verbose=bool(verbose))
+        apply_state_sources(map_original, state_code, reset=not built_geometry, verbose=bool(verbose))
         map_original.write_data(str(original_pack_dir))
         print(f"  Wrote data tables to {original_pack_dir}")
 

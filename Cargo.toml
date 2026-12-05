@@ -28,6 +28,8 @@ serde_json = "1"
 sha2 = "0.10"
 shapefile = "0.6"
 tempfile = "3"
+# TOML block-source specs (native only, with `download`)
+toml = { version = "0.8", default-features = false, features = ["parse"], optional = true }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # PMTiles geometry storage
@@ -41,7 +43,7 @@ web-sys = { version = "0.3", features = ["console"], optional = true }
 [features]
 default = ["download", "parquet", "pmtiles"]
 # Network functionality for downloading packs from URLs
-download = ["reqwest"]
+download = ["reqwest", "dep:toml"]
 # Parquet data format (disabled for WASM: zstd-sys/lz4-sys require C compilation)
 parquet = ["dep:polars"]
 # PMTiles geometry storage (WASM-compatible)

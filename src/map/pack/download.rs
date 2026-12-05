@@ -84,63 +84,6 @@ pub(crate) fn cleanup_download_dir(pack_dir: &Path, verbose: u8) -> Result<()> {
         .with_context(|| format!("failed to remove {}", download_dir.display()))
 }
 
-/// Default Dave's Redistricting block-data release used by [`super::build_pack`].
-pub(crate) const DRA_DEFAULT_VERSION: &str = "v06";
-
-/// The two Dave's Redistricting block datasets.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum DraDataset { Demographic, Election }
-
-impl DraDataset {
-    #[inline] fn stem(self) -> &'static str {
-        match self { Self::Demographic => "Demographic_Data_Block", Self::Election => "Election_Data_Block" }
-    }
-    #[inline] pub(crate) fn source_name(self) -> &'static str {
-        match self { Self::Demographic => "dra/demographic", Self::Election => "dra/election" }
-    }
-}
-
-/// A downloaded block-data CSV and where it came from.
-pub(crate) struct DownloadedCsv {
-    pub csv_path: PathBuf,
-    pub url: String,
-    pub sha256: String,
-}
-
-/// Download and extract one Dave's Redistricting block dataset for `state`.
-pub(crate) fn download_dra_block_data(
-    out_dir: &Path,
-    state: &str,
-    dataset: DraDataset,
-    version: &str,
-    verbose: u8,
-) -> Result<DownloadedCsv> {
-    let stem = dataset.stem();
-    let url = format!("https://data.dra2020.net/file/dra-block-data/{stem}_{state}.{version}.zip");
-    let zip_path = out_dir.join(format!("{stem}_{state}.{version}.zip"));
-    let out_path = out_dir.join(format!("{stem}_{state}"));
-
-    if verbose > 0 { eprintln!("[download] downloading {url}"); }
-    download_big_file(url.clone(), &zip_path, true)?;
-    let sha256 = sha256_file(&zip_path)?;
-
-    if verbose > 0 { eprintln!("[download] extracting {}", zip_path.display()); }
-    util::extract_zip(&zip_path, &out_path, true)?;
-
-    let csv_path = out_path.join(format!("{}_{state}.{version}.csv", stem.to_ascii_lowercase()));
-    ensure!(csv_path.exists(), "expected {} in {url}", csv_path.display());
-    Ok(DownloadedCsv { csv_path, url, sha256 })
-}
-
-/// SHA-256 of a file, hex encoded.
-fn sha256_file(path: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    std::io::copy(&mut file, &mut hasher)?;
-    Ok(hex::encode(hasher.finalize()))
-}
-
 /// Download geometry data from US Census TIGER 2020 PL directory
 /// Example URL: "NE" -> "https://www2.census.gov/geo/tiger/TIGER2020PL/STATE/31_NEBRASKA/31/"
 fn download_tiger_geometries(out_dir: &Path, state: &str, has_vtd: bool, verbose: u8) -> Result<()> {

@@ -142,6 +142,10 @@ Example layout:
 
 ### Data Sources (Provenance)
 
+Packs record the sources of their data series in `manifest.json` (`sources`). Geometry always
+comes from Census TIGER; demographic and election data are added per state from the source
+specs in `tools/sources/` (default: Dave's Redistricting v06).
+
 - Dave’s Redistricting App (DRA). 2020. *Block-Level Demographic Data & Election Results (v06).*  
   Available at: `https://data.dra2020.net/file/dra-block-data/`.  
   Accessed September 12, 2025.

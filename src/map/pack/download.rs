@@ -84,34 +84,61 @@ pub(crate) fn cleanup_download_dir(pack_dir: &Path, verbose: u8) -> Result<()> {
         .with_context(|| format!("failed to remove {}", download_dir.display()))
 }
 
-/// Download demographic data from Dave's redistricting
-fn download_daves_demographics(out_dir: &Path, state: &str, verbose: u8) -> Result<()> {
-    let file_url = format!("https://data.dra2020.net/file/dra-block-data/Demographic_Data_Block_{state}.v06.zip");
-    let zip_path = out_dir.join(format!("Demographic_Data_Block_{state}.v06.zip"));
-    let out_path = out_dir.join(format!("Demographic_Data_Block_{state}"));
+/// Default Dave's Redistricting block-data release used by [`super::build_pack`].
+pub(crate) const DRA_DEFAULT_VERSION: &str = "v06";
 
-    if verbose > 0 { eprintln!("[download] downloading {file_url}"); }
-    download_big_file(file_url, &zip_path, true)?;
+/// The two Dave's Redistricting block datasets.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DraDataset { Demographic, Election }
 
-    if verbose > 0 { eprintln!("[download] extracting {}", zip_path.display()); }
-    util::extract_zip(&zip_path, &out_path, true)?;
-
-    Ok(())
+impl DraDataset {
+    #[inline] fn stem(self) -> &'static str {
+        match self { Self::Demographic => "Demographic_Data_Block", Self::Election => "Election_Data_Block" }
+    }
+    #[inline] pub(crate) fn source_name(self) -> &'static str {
+        match self { Self::Demographic => "dra/demographic", Self::Election => "dra/election" }
+    }
 }
 
-/// Download election data from Dave's redistricting
-fn download_daves_elections(out_dir: &Path, state: &str, verbose: u8) -> Result<()> {
-    let file_url = format!("https://data.dra2020.net/file/dra-block-data/Election_Data_Block_{state}.v06.zip");
-    let zip_path = out_dir.join(format!("Election_Data_Block_{state}.v06.zip"));
-    let out_path = out_dir.join(format!("Election_Data_Block_{state}"));
+/// A downloaded block-data CSV and where it came from.
+pub(crate) struct DownloadedCsv {
+    pub csv_path: PathBuf,
+    pub url: String,
+    pub sha256: String,
+}
 
-    if verbose > 0 { eprintln!("[download] downloading {file_url}"); }
-    download_big_file(file_url, &zip_path, true)?;
+/// Download and extract one Dave's Redistricting block dataset for `state`.
+pub(crate) fn download_dra_block_data(
+    out_dir: &Path,
+    state: &str,
+    dataset: DraDataset,
+    version: &str,
+    verbose: u8,
+) -> Result<DownloadedCsv> {
+    let stem = dataset.stem();
+    let url = format!("https://data.dra2020.net/file/dra-block-data/{stem}_{state}.{version}.zip");
+    let zip_path = out_dir.join(format!("{stem}_{state}.{version}.zip"));
+    let out_path = out_dir.join(format!("{stem}_{state}"));
+
+    if verbose > 0 { eprintln!("[download] downloading {url}"); }
+    download_big_file(url.clone(), &zip_path, true)?;
+    let sha256 = sha256_file(&zip_path)?;
 
     if verbose > 0 { eprintln!("[download] extracting {}", zip_path.display()); }
     util::extract_zip(&zip_path, &out_path, true)?;
 
-    Ok(())
+    let csv_path = out_path.join(format!("{}_{state}.{version}.csv", stem.to_ascii_lowercase()));
+    ensure!(csv_path.exists(), "expected {} in {url}", csv_path.display());
+    Ok(DownloadedCsv { csv_path, url, sha256 })
+}
+
+/// SHA-256 of a file, hex encoded.
+fn sha256_file(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Download geometry data from US Census TIGER 2020 PL directory
@@ -166,7 +193,8 @@ fn download_census_crosswalks(out_dir: &Path, state: &str, verbose: u8) -> Resul
     Ok(())
 }
 
-/// Download all map files for the given state into the `download/` directory under `pack_dir`.
+/// Download the geometry inputs (TIGER shapes, VTD crosswalk) for the given state into
+/// the `download/` directory under `pack_dir`.
 /// Returns the path to the `download/` directory.
 pub(crate) fn download_data(state: &str, pack_dir: &Path, has_vtd: bool, verbose: u8) -> Result<PathBuf> {
     util::require_dir_exists(pack_dir)?;
@@ -177,8 +205,6 @@ pub(crate) fn download_data(state: &str, pack_dir: &Path, has_vtd: bool, verbose
     if verbose > 0 { eprintln!("[download] state={state} -> dir {}", download_dir.display()); }
 
     download_tiger_geometries(&download_dir, state, has_vtd, verbose)?;
-    download_daves_demographics(&download_dir, state, verbose)?;
-    download_daves_elections(&download_dir, state, verbose)?;
     download_census_crosswalks(&download_dir, state, verbose)?;
 
     Ok(download_dir)

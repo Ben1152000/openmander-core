@@ -25,6 +25,10 @@ mod plan;
 
 #[doc(inline)]
 pub use map::{
+    AddBlockDataReport,
+    BlockData,
+    DataSource,
+    GEOMETRY_SERIES,
     GeoId,
     GeoType,
     Map,
@@ -40,7 +44,7 @@ pub use map::{
 
 #[doc(inline)]
 #[cfg(feature = "download")]
-pub use map::{build_pack, download_pack};
+pub use map::{build_pack, download_file, download_pack};
 
 #[doc(inline)]
 pub use plan::{Plan};

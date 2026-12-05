@@ -84,6 +84,12 @@ def main():
         # Copy all manifest fields except 'files' (per-file hashes, not needed
         # for discovery), then add packDir and districts.
         entry = {k: v for k, v in manifest.items() if k != "files"}
+        # Keep source attribution (name/version/url/note) but not per-series lists or hashes.
+        if "sources" in entry:
+            entry["sources"] = [
+                {k: v for k, v in src.items() if k not in ("series", "sha256")}
+                for src in entry["sources"]
+            ]
         entry["packDir"] = pack_dir
         entry["districts"] = districts
         # Convert bounds to [[west, south], [east, north]] for MapLibre fitBounds.

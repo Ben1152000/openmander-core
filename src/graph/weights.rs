@@ -184,6 +184,77 @@ impl WeightMatrix {
         })
     }
 
+    /// Return a copy with the given columns added. A column whose name already exists
+    /// replaces the old one (even if the old one had the other type); other columns keep
+    /// their order and new ones are appended. Every column must have one value per row.
+    pub(crate) fn with_columns(
+        &self,
+        int_cols: Vec<(String, Vec<i32>)>,
+        f64_cols: Vec<(String, Vec<f64>)>,
+    ) -> Self {
+        let n = self.int.nrows();
+        // Existing columns, minus any that the new data gives the other type.
+        let (mut ints, mut f64s) = {
+            let new_ints: HashSet<&str> = int_cols.iter().map(|(n, _)| n.as_str()).collect();
+            let new_f64s: HashSet<&str> = f64_cols.iter().map(|(n, _)| n.as_str()).collect();
+            let ints: Vec<(String, Vec<i32>)> = self.int_series_names().into_iter()
+                .filter(|name| !new_f64s.contains(name))
+                .map(|name| (name.to_string(), self.int.column(self.series[name].1).to_vec()))
+                .collect();
+            let f64s: Vec<(String, Vec<f64>)> = self.f64_series_names().into_iter()
+                .filter(|name| !new_ints.contains(name))
+                .map(|name| (name.to_string(), self.f64.column(self.series[name].1).to_vec()))
+                .collect();
+            (ints, f64s)
+        };
+
+        // Replace same-typed columns in place; append new ones.
+        for (name, values) in int_cols {
+            assert_eq!(values.len(), n, "column {name} has {} rows, expected {n}", values.len());
+            match ints.iter_mut().find(|(existing, _)| *existing == name) {
+                Some(slot) => slot.1 = values,
+                None => ints.push((name, values)),
+            }
+        }
+        for (name, values) in f64_cols {
+            assert_eq!(values.len(), n, "column {name} has {} rows, expected {n}", values.len());
+            match f64s.iter_mut().find(|(existing, _)| *existing == name) {
+                Some(slot) => slot.1 = values,
+                None => f64s.push((name, values)),
+            }
+        }
+        Self::from_columns(n, ints, f64s)
+    }
+
+    /// Return a copy without the series for which `drop` returns true.
+    pub(crate) fn without_series(&self, drop: impl Fn(&str) -> bool) -> Self {
+        let n = self.int.nrows();
+        let ints = self.int_series_names().into_iter()
+            .filter(|name| !drop(name))
+            .map(|name| (name.to_string(), self.int.column(self.series[name].1).to_vec()))
+            .collect();
+        let f64s = self.f64_series_names().into_iter()
+            .filter(|name| !drop(name))
+            .map(|name| (name.to_string(), self.f64.column(self.series[name].1).to_vec()))
+            .collect();
+        Self::from_columns(n, ints, f64s)
+    }
+
+    fn from_columns(n: usize, ints: Vec<(String, Vec<i32>)>, f64s: Vec<(String, Vec<f64>)>) -> Self {
+        let mut int_data = Array2::<i32>::zeros((n, ints.len()));
+        for (c, (_, values)) in ints.iter().enumerate() {
+            int_data.column_mut(c).assign(&ArrayView1::from(values.as_slice()));
+        }
+        let mut f64_data = Array2::<f64>::zeros((n, f64s.len()));
+        for (c, (_, values)) in f64s.iter().enumerate() {
+            f64_data.column_mut(c).assign(&ArrayView1::from(values.as_slice()));
+        }
+        Self::from_arrays(
+            ints.into_iter().map(|(n, _)| n).collect(), int_data,
+            f64s.into_iter().map(|(n, _)| n).collect(), f64_data,
+        )
+    }
+
     /// Create a new empty WeightMatrix with a given size, copying the existing series.
     pub(crate) fn copy_of_size(&self, size: usize) -> Self {
         Self {
@@ -393,5 +464,33 @@ mod tests {
         let m = WeightMatrix::new(3, HashMap::new(), HashMap::new());
         assert_eq!(m.series().len(), 0);
         assert_eq!(m.get_as_f64("anything", 0), None);
+    }
+
+    #[test]
+    fn test_with_columns_replaces_and_appends() {
+        let m = make_matrix().with_columns(
+            vec![("votes".into(), vec![1, 2, 3]), ("new".into(), vec![7, 8, 9])],
+            vec![],
+        );
+        assert_eq!(m.column_as_f64("votes"), Some(vec![1.0, 2.0, 3.0]));
+        assert_eq!(m.column_as_f64("new"), Some(vec![7.0, 8.0, 9.0]));
+        assert_eq!(m.column_as_f64("area"), Some(vec![1.5, 2.5, 3.5]));
+        assert_eq!(m.int_series_names().len(), 3);
+    }
+
+    #[test]
+    fn test_with_columns_changes_type() {
+        let m = make_matrix().with_columns(vec![], vec![("pop".into(), vec![0.5, 0.25, 0.125])]);
+        assert!(m.int_series_names().iter().all(|&n| n != "pop"));
+        assert!(m.f64_series_names().contains(&"pop"));
+        assert_eq!(m.column_as_f64("pop"), Some(vec![0.5, 0.25, 0.125]));
+        assert_eq!(m.column_as_f64("votes"), Some(vec![10.0, 20.0, 30.0]));
+    }
+
+    #[test]
+    fn test_without_series() {
+        let m = make_matrix().without_series(|n| n == "pop" || n == "area");
+        assert_eq!(m.series(), HashSet::from(["votes".to_string()]));
+        assert_eq!(m.column_as_f64("votes"), Some(vec![10.0, 20.0, 30.0]));
     }
 }

@@ -1,3 +1,4 @@
+mod data;
 mod geo_id;
 mod geo_ty;
 mod io;
@@ -8,6 +9,7 @@ mod parent;
 mod util;
 pub mod pack;
 
+pub use data::{AddBlockDataReport, BlockData, DataSource, GEOMETRY_SERIES};
 pub use geo_id::GeoId;
 pub use geo_ty::GeoType;
 pub use map::Map;
@@ -17,4 +19,4 @@ pub use parent::ParentRefs;
 pub use pack::{PackFormat, PackSink, PackSource, DiskPack, MemPack, validate_pack};
 
 #[cfg(feature = "download")]
-pub use pack::{build_pack, download_pack};
+pub use pack::{build_pack, download_file, download_pack};

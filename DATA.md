@@ -408,6 +408,28 @@ A small JSON index: `pack_id`, name/FIPS, version, CRS (`EPSG:4269`), `formats.d
 let the frontend `fitBounds` before any geometry loads. It is the only file that must be read
 first; everything else is discovered from it.
 
+`sources` (optional) records where the data series came from, in the order they were applied:
+`name`, `version`, `url`, `sha256` of the input file, `note`, and the `series` that source
+still provides. It is read into `Map::sources` and written back on every write, so a
+read → write round trip keeps it.
+
+### 3.1a Block data is added after the geometry build (`src/map/data.rs`)
+
+`Map::build_pack` builds geometry only: shapes, parent refs, island bridges and the
+geometric columns (`centroid_lon/lat`, `area_m2`, `land_m2`, `water_m2`,
+`outer_perimeter_m`, listed in `GEOMETRY_SERIES`). Demographic and election series are
+added afterwards by `Map::add_block_data(&BlockData, Option<DataSource>)`: a table of numeric
+columns keyed by 15-digit 2020 block GEOID is scattered onto the block layer (unmatched rows
+skipped, missing blocks = 0) and summed into every other layer through the block → parent
+index. Same-named series are replaced; `Map::drop_series` removes series. Geometry series can
+be neither replaced nor dropped. `Map::write_data_to_pack` then rewrites only `data/*` and the
+manifest of an existing pack, so swapping data never rebuilds region files or PMTiles.
+
+The pack tools drive this from per-state source specs (`tools/sources/default.toml`,
+`tools/sources/states/<ST>.toml`; adapters for Dave's Redistricting, Redistricting Data Hub
+block files, and generic CSVs). `tools/refresh_data.py <ST>` re-applies a state's spec to an
+existing pack.
+
 ### 3.2 Tabular data — CSV (`src/io/csv/pack.rs`)
 
 The webpacks use **CSV** for the demographic tables. The reader is a tuned two-pass parser:

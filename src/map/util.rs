@@ -161,3 +161,14 @@ pub(crate) fn state_abbr_to_fips(state: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// FIPS code → two-letter postal code (inverse of [`state_abbr_to_fips`]).
+pub(crate) fn fips_to_state_abbr(fips: &str) -> Option<&'static str> {
+    const ABBRS: [&str; 52] = [
+        "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID",
+        "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO",
+        "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA",
+        "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "PR",
+    ];
+    ABBRS.into_iter().find(|abbr| state_abbr_to_fips(abbr) == Some(fips))
+}

@@ -11,3 +11,4 @@ packs
 .DS_Store
 ignore/
 profile.json.gz
+__pycache__/

@@ -12,4 +12,4 @@ pub use pack::validate_pack;
 pub use source::{PackSource, PackSink, DiskPack, MemPack};
 
 #[cfg(feature = "download")]
-pub use pack::{build_pack, download_pack};
+pub use pack::{build_pack, download_file, download_pack};

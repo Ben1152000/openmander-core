@@ -2,12 +2,15 @@
 """
 Build a state pack, convert it to PMTiles (webpack) format, and optionally copy it to the app.
 
-Downloads census data if needed, builds the parquet pack, then converts to PMTiles.
+Downloads Census geometry and builds a geometry-only parquet pack, adds block data
+(demographics, elections) from the state's source spec in tools/sources/, then converts
+to PMTiles.
 
 Requires openmander to be installed in the current Python environment.
 
 Usage:
     python build_pack.py [state_code] [--no-vtd] [--verbose] [--no-split] [--split-size=MB] [-f]
+                         [--refresh-data]
 
 Example:
     python build_pack.py IL
@@ -15,6 +18,9 @@ Example:
     python build_pack.py IL -f               # rebuild even if pack already exists
     python build_pack.py IL --no-split       # skip file splitting
     python build_pack.py IL --split-size=25  # split at 25 MiB instead of 50 MiB
+    python build_pack.py IL --refresh-data   # keep geometry, re-apply the source spec
+
+To update only the data of an existing pack (no PMTiles rebuild), use refresh_data.py.
 """
 
 import hashlib
@@ -25,6 +31,8 @@ import traceback
 from pathlib import Path
 
 import openmander
+
+from sources import apply_sources, spec_path
 
 # repo root (one level above this tools/ directory); packs/ lives here
 DATA_DIR = Path(__file__).parent.parent
@@ -83,6 +91,7 @@ def build_pack_for_state(
     rebuild: bool = False,
     do_split: bool = True,
     split_size_mb: int = 50,
+    refresh_data: bool = False,
 ) -> None:
     """Build a single state pack end-to-end. Raises on failure."""
     chunk_size = split_size_mb * 1024 * 1024
@@ -99,25 +108,35 @@ def build_pack_for_state(
         print(f"\n[Step 1] Removing existing pack (--force)...")
         shutil.rmtree(original_pack_dir)
 
+    built_geometry = False
     if not original_pack_dir.exists():
         print(f"\n[Step 1] Pack not found at {original_pack_dir}")
-        print(f"  Downloading data and building pack for {state_code}...")
+        print(f"  Downloading geometry and building pack for {state_code}...")
         result_path = openmander.build_pack(
             state_code,
             path=str(state_dir),
             has_vtd=has_vtd,
+            include_data=False,
             verbose=verbose,
         )
-        print(f"  Built pack at {result_path}")
+        print(f"  Built geometry-only pack at {result_path}")
+        built_geometry = True
     else:
         print(f"\n[Step 1] Using existing pack: {original_pack_dir}")
+
+    map_original = openmander.Map(str(original_pack_dir))
+    print(f"  Read pack (parquet format)")
+
+    # Block data: applied to a fresh geometry build, or re-applied on request.
+    if built_geometry or refresh_data:
+        print(f"\n[Step 1b] Adding block data from {spec_path(state_code)}...")
+        apply_sources(map_original, state_code, reset=not built_geometry, verbose=bool(verbose))
+        map_original.write_data(str(original_pack_dir))
+        print(f"  Wrote data tables to {original_pack_dir}")
 
     # Step 2: Convert parquet -> PMTiles
     pmtiles_pack_dir = state_dir / f"{state_code}_2020_webpack"
     print(f"\n[Step 2] Converting parquet -> PMTiles...")
-
-    map_original = openmander.Map(str(original_pack_dir))
-    print(f"  Read pack (parquet format)")
 
     pmtiles_pack_dir.mkdir(parents=True, exist_ok=True)
     map_original.to_pack(str(pmtiles_pack_dir), format="pmtiles")
@@ -157,6 +176,7 @@ def main():
                 (int(f.split("=", 1)[1]) for f in flags if f.startswith("--split-size=")),
                 50,
             ),
+            refresh_data="--refresh-data" in flags,
         )
     except Exception as e:
         print(f"Error: {e}")

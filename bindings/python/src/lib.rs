@@ -21,6 +21,7 @@ fn openmander(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(pyo3::wrap_pyfunction!(build_pack, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(download_pack, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(download_file, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(validate_pack, m)?)?;
 
     Ok(())

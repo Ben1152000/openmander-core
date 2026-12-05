@@ -1,0 +1,12 @@
+# Block data applied to every state that has no tools/sources/states/<ST>.toml.
+# Sources are applied in order; a later source replaces same-named series.
+
+[[source]]
+adapter = "dra"
+dataset = "demographic"
+version = "v06"
+
+[[source]]
+adapter = "dra"
+dataset = "election"
+version = "v06"

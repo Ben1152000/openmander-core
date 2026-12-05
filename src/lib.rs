@@ -27,6 +27,13 @@ mod plan;
 pub use map::{
     AddBlockDataReport,
     BlockData,
+    Crosswalk,
+    DisaggregateReport,
+    Disaggregation,
+    Rounding,
+    UnitData,
+    Unmatched,
+    Weight,
     DataSource,
     GEOMETRY_SERIES,
     GeoId,

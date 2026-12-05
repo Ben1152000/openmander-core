@@ -68,7 +68,7 @@ pub struct AddBlockDataReport {
 
 /// Zero-pad an all-digit GEOID shorter than 15 characters (CSV readers often drop
 /// leading zeros).
-fn normalize_block_geoid(s: &str) -> String {
+pub(crate) fn normalize_block_geoid(s: &str) -> String {
     let s = s.trim();
     if s.len() < 15 && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
         format!("{s:0>15}")
@@ -165,9 +165,19 @@ impl BlockData {
 
     /// Like [`Self::read_csv`], from any reader.
     pub fn read_csv_from<R: Read>(reader: R, id_col: &str) -> Result<Self> {
+        Self::read_csv_impl(reader, id_col, true)
+    }
+
+    /// Like [`Self::read_csv_from`], for unit-level data (precincts, VTDs, ...): ids are
+    /// only trimmed, never padded to block GEOID length.
+    pub fn read_unit_csv_from<R: Read>(reader: R, id_col: &str) -> Result<Self> {
+        Self::read_csv_impl(reader, id_col, false)
+    }
+
+    fn read_csv_impl<R: Read>(reader: R, id_col: &str, pad_geoids: bool) -> Result<Self> {
         let mut rdr = csv::ReaderBuilder::new().has_headers(true).from_reader(reader);
         let headers: Vec<String> = rdr.headers().context("failed to read CSV headers")?
-            .iter().map(|s| s.trim().to_string()).collect();
+            .iter().map(|s| s.trim().trim_start_matches('\u{feff}').to_string()).collect();
         let id_idx = headers.iter().position(|h| h == id_col)
             .ok_or_else(|| anyhow!("CSV has no id column '{id_col}' (columns: {})", headers.join(", ")))?;
 
@@ -191,7 +201,10 @@ impl BlockData {
         }).collect();
 
         let mut data = Self::new(records.iter()
-            .map(|r| normalize_block_geoid(r.get(id_idx).unwrap_or("")))
+            .map(|r| {
+                let id = r.get(id_idx).unwrap_or("");
+                if pad_geoids { normalize_block_geoid(id) } else { id.trim().to_string() }
+            })
             .collect());
         for (ci, kind) in kinds.iter().enumerate() {
             match kind {

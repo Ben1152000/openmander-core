@@ -1,4 +1,5 @@
 mod data;
+mod disaggregate;
 mod geo_id;
 mod geo_ty;
 mod io;
@@ -12,6 +13,7 @@ pub mod pack;
 pub mod sources;
 
 pub use data::{AddBlockDataReport, BlockData, DataSource, GEOMETRY_SERIES};
+pub use disaggregate::{Crosswalk, DisaggregateReport, Disaggregation, Rounding, UnitData, Unmatched, Weight};
 pub use geo_id::GeoId;
 pub use geo_ty::GeoType;
 pub use map::Map;

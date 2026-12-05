@@ -436,6 +436,18 @@ CSVs. `Map::add_source` / `Map::apply_sources` feed them to `add_block_data`;
 build (`BlockSource::defaults()` = Dave's Redistricting v06). `tools/refresh_data.py <ST>`
 re-applies a state's spec to an existing pack.
 
+Data reported for larger units (precincts, VTDs, counties) is split down to blocks first
+with `Map::disaggregate(&UnitData, &Disaggregation)` (`src/map/disaggregate.rs`, not gated, so
+WASM has it too). A `Crosswalk` puts each block in a unit: `Layer(GeoType)` uses the map's own
+parent refs, `Table` is an explicit block → unit id table (e.g. RDH's `PRECINCTID` column,
+read with `Crosswalk::read_csv_from`). Each block gets `value × w_block / w_unit`, with weight
+`V_20_VAP_Total` by default (or another series, a linear combination, uniform, or land area);
+a unit whose blocks all weigh 0 is split equally. Integer columns use largest-remainder
+(Hamilton) rounding per unit and column, so unit totals are exact. Units with no blocks are an
+error unless `remap`ped or dropped (`Unmatched::Drop`, listed with their totals in the
+`DisaggregateReport`). Read unit tables with `BlockData::read_unit_csv_from`, which does not
+pad ids.
+
 ### 3.2 Tabular data — CSV (`src/io/csv/pack.rs`)
 
 The webpacks use **CSV** for the demographic tables. The reader is a tuned two-pass parser:

@@ -7,7 +7,7 @@
 
 use std::{fs::File, io::Write, path::{Path, PathBuf}, time::Duration};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{blocking::{Client, Response}, header};
 use sha2::{Digest, Sha256};
 
@@ -91,6 +91,90 @@ pub(crate) fn fetch(url: &str, subdir: &str, opts: &SourceOptions) -> Result<Pat
         Some(v) => File::create(&meta)?.write_all(v.as_bytes())?,
         None => { let _ = std::fs::remove_file(&meta); }
     }
+    Ok(dest)
+}
+
+const RDH_API_FILE: &str = "https://redistrictingdatahub.org/wp-json/download/file/";
+const RDH_USER_VAR: &str = "RDH_USERNAME";
+const RDH_PASS_VAR: &str = "RDH_PASSWORD";
+
+/// Return a local copy of the Redistricting Data Hub file `file` (e.g.
+/// `"de_2024_gen_2020_blocks_csv.zip"`), cached under `<cache root>/rdh/`.
+///
+/// If it is not cached (or `opts.refresh` is set and a login is available) it is
+/// downloaded through the RDH API, which takes the account's username and password as
+/// query parameters and needs an account approved for API access. They are read from
+/// `RDH_USERNAME` / `RDH_PASSWORD` and are never printed, logged, cached, or put in
+/// error messages: request errors are reported without their URL.
+pub(crate) fn fetch_rdh(file: &str, opts: &SourceOptions) -> Result<PathBuf> {
+    if file.is_empty() || file.contains('/') || file.contains('\\') || file.starts_with('.') {
+        bail!("rdh_file must be a bare RDH file name, got {file:?}");
+    }
+    let dest = cache_root(opts)?.join("rdh").join(file);
+    let login = match (std::env::var(RDH_USER_VAR), std::env::var(RDH_PASS_VAR)) {
+        (Ok(u), Ok(p)) if !u.is_empty() && !p.is_empty() => Some((u, p)),
+        _ => None,
+    };
+
+    if dest.exists() && (!opts.refresh || login.is_none()) {
+        if opts.refresh {
+            eprintln!("[sources] {RDH_USER_VAR}/{RDH_PASS_VAR} not set; using cached {}", dest.display());
+        } else if opts.verbose > 0 {
+            eprintln!("[sources] cached: {}", dest.display());
+        }
+        return Ok(dest);
+    }
+    let Some((user, pass)) = login else {
+        bail!(
+            "RDH file {file} is not cached and {RDH_USER_VAR}/{RDH_PASS_VAR} are not set. \
+             Either set them (the account needs RDH API access) or download {file} from \
+             redistrictingdatahub.org yourself and put it at {}",
+            dest.display()
+        );
+    };
+
+    eprintln!("[sources] downloading {file} from the Redistricting Data Hub API");
+    let dir = dest.parent().expect("cache path has a parent");
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+
+    // `without_url` keeps the credential-bearing query string out of error messages.
+    let mut resp = client()?
+        .get(format!("{RDH_API_FILE}{file}"))
+        .query(&[("username", user.as_str()), ("password", pass.as_str())])
+        .send()
+        .map_err(|e| anyhow!("RDH download of {file} failed: {}", e.without_url()))?;
+    drop((user, pass));
+
+    let status = resp.status();
+    if !status.is_success() {
+        bail!(
+            "RDH download of {file} failed with HTTP {status}. Check that the file name is right \
+             and that the account has RDH API access."
+        );
+    }
+    let is_html = resp.headers().get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/html"));
+    if is_html {
+        bail!(
+            "RDH returned a web page instead of {file}: the login was rejected or the account \
+             does not have API access (request it at redistrictingdatahub.org)."
+        );
+    }
+
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).context("create temp file")?;
+    std::io::copy(&mut resp, &mut tmp)
+        .map_err(|e| anyhow!("RDH download of {file} failed while reading: {e}"))?;
+    tmp.as_file().sync_all().ok();
+    if file.to_ascii_lowercase().ends_with(".zip") {
+        let mut magic = [0u8; 2];
+        use std::io::{Read, Seek};
+        let f = tmp.as_file_mut();
+        f.rewind()?;
+        let n = f.read(&mut magic)?;
+        ensure!(n == 2 && &magic == b"PK", "RDH response for {file} is not a zip file");
+    }
+    tmp.persist(&dest).with_context(|| format!("write {}", dest.display()))?;
     Ok(dest)
 }
 

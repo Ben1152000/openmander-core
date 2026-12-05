@@ -75,10 +75,15 @@ pub enum BlockSource {
         #[serde(default = "default_dra_version")]
         version: String,
     },
-    /// Redistricting Data Hub election results disaggregated to 2020 blocks, from a local
-    /// CSV or zip (RDH downloads need an account).
+    /// Redistricting Data Hub election results disaggregated to 2020 blocks. Give either
+    /// `path` (a CSV/zip you downloaded) or `rdh_file` (the file name on RDH, e.g.
+    /// `"de_2024_gen_2020_blocks_csv.zip"`), which is fetched through the RDH API with
+    /// `RDH_USERNAME` / `RDH_PASSWORD` from the environment (needs RDH API access).
     RdhBlock {
-        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rdh_file: Option<String>,
         /// CSV inside a zip, if it has several.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         member: Option<String>,
@@ -144,11 +149,19 @@ impl BlockSource {
         Self::Dra { dataset, version: DRA_DEFAULT_VERSION.to_string() }
     }
 
-    /// A Redistricting Data Hub block file with default options.
+    /// A local Redistricting Data Hub block file with default options.
     pub fn rdh_block(path: impl Into<PathBuf>) -> Self {
         Self::RdhBlock {
-            path: path.into(), member: None, id_col: default_rdh_id_col(), year: None,
-            offices: BTreeMap::new(), version: None, note: None,
+            path: Some(path.into()), rdh_file: None, member: None, id_col: default_rdh_id_col(),
+            year: None, offices: BTreeMap::new(), version: None, note: None,
+        }
+    }
+
+    /// A Redistricting Data Hub block file fetched by name through the RDH API.
+    pub fn rdh_file(file: impl Into<String>) -> Self {
+        Self::RdhBlock {
+            path: None, rdh_file: Some(file.into()), member: None, id_col: default_rdh_id_col(),
+            year: None, offices: BTreeMap::new(), version: None, note: None,
         }
     }
 
@@ -197,8 +210,9 @@ impl BlockSource {
     /// Expand `~` and resolve relative local paths against `base`.
     pub fn resolve_paths(self, base: &Path) -> Self {
         match self {
-            Self::RdhBlock { path, member, id_col, year, offices, version, note } => Self::RdhBlock {
-                path: cache::resolve_path(&path, Some(base)), member, id_col, year, offices, version, note,
+            Self::RdhBlock { path, rdh_file, member, id_col, year, offices, version, note } => Self::RdhBlock {
+                path: path.map(|p| cache::resolve_path(&p, Some(base))),
+                rdh_file, member, id_col, year, offices, version, note,
             },
             Self::Csv { name, path, url, member, id_col, rename, include, version, note } => Self::Csv {
                 name, path: path.map(|p| cache::resolve_path(&p, Some(base))), url, member, id_col,
@@ -232,23 +246,25 @@ impl BlockSource {
                     ..Default::default()
                 }))
             }
-            Self::RdhBlock { path, member, id_col, year, offices, version, note } => {
-                let path = cache::resolve_path(path, None);
+            Self::RdhBlock { path, rdh_file, member, id_col, year, offices, version, note } => {
+                let path = match (path, rdh_file) {
+                    (Some(p), None) => cache::resolve_path(p, None),
+                    (None, Some(f)) => cache::fetch_rdh(f, opts)?,
+                    _ => bail!("rdh_block source: give exactly one of `path` or `rdh_file`"),
+                };
                 let data = cache::with_csv_reader(&path, member.as_deref(), None, |r| {
                     rdh::read_rdh_block_csv(r, id_col, *year, offices)
                 }).with_context(|| format!("read RDH file {}", path.display()))?;
                 if opts.verbose > 0 {
                     eprintln!("[sources] {}: {:?}", path.display(), data.series_names());
                 }
+                let file_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 Ok((data, DataSource {
                     name: "rdh/block-election".to_string(),
                     version: version.clone(),
                     url: None,
                     sha256: Some(cache::sha256_file(&path)?),
-                    note: Some(note.clone().unwrap_or_else(|| format!(
-                        "Redistricting Data Hub file {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ))),
+                    note: Some(note.clone().unwrap_or_else(|| format!("Redistricting Data Hub file {file_name}"))),
                     series: Vec::new(),
                 }))
             }
@@ -323,7 +339,8 @@ impl BlockSource {
     pub fn describe(&self) -> String {
         match self {
             Self::Dra { dataset, version } => format!("dra {} {version}", dataset.label()),
-            Self::RdhBlock { path, .. } => format!("rdh_block {}", path.display()),
+            Self::RdhBlock { path: Some(p), .. } => format!("rdh_block {}", p.display()),
+            Self::RdhBlock { rdh_file, .. } => format!("rdh_block {}", rdh_file.as_deref().unwrap_or("?")),
             Self::Csv { name, .. } => format!("csv {name}"),
         }
     }
@@ -367,7 +384,7 @@ mod tests {
         assert_eq!(sources[1], BlockSource::Dra { dataset: DraDataset::Election, version: "v07".into() });
         match &sources[2] {
             BlockSource::RdhBlock { path, year, id_col, .. } => {
-                assert_eq!(path, &dir.path().join("states/tx.zip"));
+                assert_eq!(path.as_deref(), Some(dir.path().join("states/tx.zip").as_path()));
                 assert_eq!(*year, Some(2024));
                 assert_eq!(id_col, "GEOID20");
             }
@@ -424,6 +441,29 @@ mod tests {
         assert_eq!(data.int_column("X"), Some(&[1][..]));
         assert_eq!(prov.name, "mine");
         assert!(prov.sha256.is_some());
+    }
+
+    #[test]
+    fn rdh_file_without_credentials_says_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = SourceOptions { cache_dir: Some(dir.path().to_path_buf()), ..Default::default() };
+        // Only meaningful when the test environment has no RDH login configured.
+        if std::env::var_os("RDH_USERNAME").is_some() { return }
+        let err = BlockSource::rdh_file("de_2024_gen_2020_blocks_csv.zip")
+            .load(None, &opts).unwrap_err().to_string();
+        assert!(err.contains("RDH_USERNAME"), "{err}");
+        assert!(err.contains(&dir.path().join("rdh").display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn rdh_file_uses_cached_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("rdh")).unwrap();
+        std::fs::write(dir.path().join("rdh/x.csv"), "GEOID20,G24PREDHAR\n010010201001000,4\n").unwrap();
+        let opts = SourceOptions { cache_dir: Some(dir.path().to_path_buf()), ..Default::default() };
+        let (data, prov) = BlockSource::rdh_file("x.csv").load(None, &opts).unwrap();
+        assert_eq!(data.int_column("E_24_PRES_Dem"), Some(&[4][..]));
+        assert_eq!(prov.url, None);
     }
 
     #[test]

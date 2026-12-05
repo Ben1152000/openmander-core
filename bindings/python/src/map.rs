@@ -358,13 +358,18 @@ impl Map {
         if dataset.is_some() { Ok(reports.get_item(0)?) } else { Ok(reports.into_any()) }
     }
 
-    /// Add Redistricting Data Hub election results disaggregated to 2020 blocks, from a
-    /// downloaded CSV or zip. Candidates become ``E_<YY>_<OFFICE>_{Dem,Rep,Total}``;
-    /// all US House districts combine into ``CONG``.
+    /// Add Redistricting Data Hub election results disaggregated to 2020 blocks.
+    /// Candidates become ``E_<YY>_<OFFICE>_{Dem,Rep,Total}``; all US House districts
+    /// combine into ``CONG``.
     ///
     /// Parameters
     /// ----------
-    /// path : str
+    /// path : str, optional
+    ///     A CSV or zip you downloaded.
+    /// rdh_file : str, optional
+    ///     Instead of ``path``: the RDH file name (e.g. "de_2024_gen_2020_blocks_csv.zip"),
+    ///     downloaded through the RDH API with ``RDH_USERNAME`` / ``RDH_PASSWORD`` from the
+    ///     environment (the account needs RDH API access). Cached after the first download.
     /// year : int, optional
     ///     Election year; needed only if the file's columns don't settle it.
     /// offices : dict[str, str], optional
@@ -374,25 +379,31 @@ impl Map {
     ///     CSV inside the zip, if it has several.
     /// version, note : str, optional
     ///     Provenance recorded in the manifest.
-    #[pyo3(signature = (path, year=None, offices=None, id_col="GEOID20", member=None, version=None, note=None, verbose=0))]
+    #[pyo3(signature = (path=None, year=None, offices=None, id_col="GEOID20", member=None, version=None, note=None, rdh_file=None, refresh=false, cache_dir=None, verbose=0))]
     #[allow(clippy::too_many_arguments)]
     pub fn add_rdh_data<'py>(
         &mut self,
         py: Python<'py>,
-        path: &str,
+        path: Option<&str>,
         year: Option<u16>,
         offices: Option<std::collections::BTreeMap<String, String>>,
         id_col: &str,
         member: Option<String>,
         version: Option<String>,
         note: Option<String>,
+        rdh_file: Option<String>,
+        refresh: bool,
+        cache_dir: Option<&str>,
         verbose: u8,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if path.is_some() == rdh_file.is_some() {
+            return Err(PyValueError::new_err("give exactly one of `path` or `rdh_file`"));
+        }
         let source = openmander_core::BlockSource::RdhBlock {
-            path: path.into(), member, id_col: id_col.to_string(), year,
+            path: path.map(Into::into), rdh_file, member, id_col: id_col.to_string(), year,
             offices: offices.unwrap_or_default(), version, note,
         };
-        let reports = self.run_sources(py, &[source], false, None, false, verbose)?;
+        let reports = self.run_sources(py, &[source], false, cache_dir, refresh, verbose)?;
         reports.get_item(0)
     }
 

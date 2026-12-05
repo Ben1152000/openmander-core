@@ -25,6 +25,7 @@ To update only the data of an existing pack (no PMTiles rebuild), use refresh_da
 
 import hashlib
 import json
+import os
 import shutil
 import sys
 import traceback
@@ -47,13 +48,35 @@ def spec_path(state_code: str) -> Path:
     return state_file if state_file.exists() else SOURCES_DIR / "default.toml"
 
 
+def load_dotenv() -> None:
+    """Load KEY=VALUE lines from a .env file (openmander-core root, then the current
+    directory) into os.environ, without overriding variables that are already set.
+
+    Used for the Redistricting Data Hub login (RDH_USERNAME / RDH_PASSWORD). Values are
+    never printed. The .env file is gitignored.
+    """
+    for path in (Path(__file__).parent.parent / ".env", Path.cwd() / ".env"):
+        if not path.is_file():
+            continue
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.removeprefix("export ").split("=", 1)
+            key, value = key.strip(), value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            os.environ.setdefault(key, value)
+
+
 def apply_state_sources(mp, state_code: str, *, reset: bool, refresh: bool = False,
                         verbose: bool = False) -> None:
     """Apply a state's source spec to an openmander.Map in place."""
+    load_dotenv()
     sources = openmander.load_source_spec(str(spec_path(state_code)))
     reports = mp.apply_sources(sources, reset=reset, refresh=refresh, verbose=int(verbose))
     for src, r in zip(sources, reports):
-        label = " ".join(str(v) for k, v in src.items() if k in ("adapter", "dataset", "version", "name", "path"))
+        label = " ".join(str(v) for k, v in src.items() if k in ("adapter", "dataset", "version", "name", "path", "rdh_file"))
         print(f"  {label}: +{len(r['added'])} new, {len(r['replaced'])} replaced series; "
               f"{r['matched_rows']} rows matched, {r['unmatched_rows']} unmatched, "
               f"{r['blocks_without_data']} blocks without data")

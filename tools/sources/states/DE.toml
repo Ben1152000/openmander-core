@@ -1,0 +1,20 @@
+# Delaware: Dave's Redistricting v06 plus Redistricting Data Hub block-level results.
+# RDH comes first so that DRA's numbers win where both cover a race (E_24_PRES);
+# RDH adds the other 2024 statewide races and the at-large House seat.
+# RDH files are downloaded by hand from redistrictingdatahub.org into
+# openmander-data/sources/rdh/DE/ (paths are relative to this file).
+
+[[source]]
+adapter = "rdh_block"
+path = "../../../../openmander-data/sources/rdh/DE/de_2024_gen_2020_blocks_csv.zip"
+version = "2024-general"
+
+[[source]]
+adapter = "dra"
+dataset = "demographic"
+version = "v06"
+
+[[source]]
+adapter = "dra"
+dataset = "election"
+version = "v06"

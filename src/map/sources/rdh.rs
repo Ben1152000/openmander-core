@@ -3,7 +3,8 @@
 //! RDH column names encode the contest. Two styles are recognized:
 //!
 //! - `G24PREDHAR`: `G` + year + office(3) + party(1) + candidate(3) (TX, OH, VA, ...)
-//! - `GCON02DFIL`: `G` + `CON` + district + party(1) + candidate(3) (US House, no year)
+//! - `GCON02DFIL`: `G` + `CON` + district + party(1) + candidate(3) (US House, no year;
+//!   at-large states use `AL` for the district, e.g. `GCONALDMCB`)
 //! - `PREDEM24`:   office(3) + party(3) + year (WI)
 //!
 //! Candidates are summed into `E_<YY>_<OFFICE>_{Dem,Rep,Total}`: Dem/Rep are the D/R
@@ -19,10 +20,11 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use crate::map::BlockData;
 
 /// RDH office code → openmander office name (as in `E_<YY>_<OFFICE>_*`).
-pub const OFFICES: [(&str, &str); 12] = [
+pub const OFFICES: [(&str, &str); 13] = [
     ("PRE", "PRES"), ("USS", "SEN"), ("CON", "CONG"), ("USH", "CONG"),
     ("GOV", "GOV"), ("LTG", "LTG"), ("ATG", "AG"), ("SOS", "SOS"),
     ("TRE", "TREAS"), ("AUD", "AUD"), ("CMP", "CMPTR"), ("COM", "CMPTR"),
+    ("INS", "INS"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +41,7 @@ fn parse_header(h: &str) -> Option<(Option<String>, String, Party)> {
     let h = h.trim();
     if !h.is_ascii() { return None }
     let party1 = |p: &str| match p { "D" => Party::Dem, "R" => Party::Rep, _ => Party::Other };
-    if h.len() == 10 && h.starts_with("GCON") && is_digits(&h[4..6]) && is_upper(&h[6..7])
+    if h.len() == 10 && h.starts_with("GCON") && (is_digits(&h[4..6]) || &h[4..6] == "AL") && is_upper(&h[6..7])
         && is_upper_or_digit(&h[7..10])
     {
         return Some((None, "CON".into(), party1(&h[6..7])));
@@ -156,6 +158,15 @@ mod tests {
             ("E_24_PRES".to_string(), vec![(4, Dem), (5, Rep), (6, Other)]),
             ("E_24_SEN".to_string(), vec![(7, Dem), (8, Rep)]),
             ("E_24_CONG".to_string(), vec![(9, Dem), (10, Rep), (11, Rep)]),
+        ]));
+    }
+
+    #[test]
+    fn at_large_house_and_insurance() {
+        let c = parse(&["G24INSDNAV", "G24INSRTAY", "GCONALDMCB", "GCONALRWHA"], None).unwrap();
+        assert_eq!(c, BTreeMap::from([
+            ("E_24_CONG".to_string(), vec![(2, Dem), (3, Rep)]),
+            ("E_24_INS".to_string(), vec![(0, Dem), (1, Rep)]),
         ]));
     }
 

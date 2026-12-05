@@ -36,7 +36,7 @@ data tables without touching geometry.
 ## RDH login
 
 `rdh_file` sources download through the Redistricting Data Hub API, which needs an RDH
-account approved for API access (request it from RDH). Put the login in a `.env` file in
+account approved for API access (request it from RDH). Put the login in a `.env` file (start from `.env.example`) in
 `openmander-core/` (gitignored; `build_pack.py` / `refresh_data.py` load it, and variables
 already set in the environment win):
 

@@ -78,7 +78,44 @@ pub(crate) fn report_to_dict<'py>(py: Python<'py>, r: &openmander_core::AddBlock
     d.set_item("blocks_without_data", r.blocks_without_data)?;
     d.set_item("added", r.added.clone())?;
     d.set_item("replaced", r.replaced.clone())?;
+    if let Some(split) = &r.split { d.set_item("split", split_report_to_dict(py, split)?)?; }
     Ok(d)
+}
+
+fn split_report_to_dict<'py>(py: Python<'py>, r: &openmander_core::DisaggregateReport) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("data_units", r.data_units)?;
+    d.set_item("matched_units", r.matched_units)?;
+    d.set_item("remapped_units", r.remapped_units)?;
+    d.set_item("dropped_units", r.dropped_units.clone())?;
+    d.set_item("dropped_totals", r.dropped_totals.iter().cloned().collect::<std::collections::HashMap<_, _>>())?;
+    d.set_item("uniform_units", r.uniform_units.clone())?;
+    d.set_item("units_without_data", r.units_without_data)?;
+    d.set_item("blocks_without_unit", r.blocks_without_unit)?;
+    Ok(d)
+}
+
+/// Build a table from ids and a dict of columns (ints → count columns, else floats).
+fn columns_to_data<'py>(ids: Vec<String>, columns: &Bound<'py, PyDict>) -> PyResult<openmander_core::BlockData> {
+    let mut data = openmander_core::BlockData::new(ids);
+    for (name, values) in columns.iter() {
+        let name: String = name.extract()?;
+        let values: &Bound<'py, PyAny> = &values;
+        // Prefer integers; fall back to floats (e.g. a float NumPy array).
+        let added = match values.extract::<Vec<i64>>() {
+            Ok(ints) => {
+                let ints = ints.into_iter()
+                    .map(|v| i32::try_from(v).map_err(|_| PyValueError::new_err(format!(
+                        "column {name}: value {v} does not fit in a 32-bit integer"))))
+                    .collect::<PyResult<Vec<i32>>>()?;
+                data.add_int(name, ints)
+            }
+            Err(_) => data.add_f64(name.clone(), values.extract::<Vec<f64>>().map_err(|_| PyValueError::new_err(
+                format!("column {name} must be a sequence of numbers")))?),
+        };
+        added.map_err(|e| PyValueError::new_err(e.to_string()))?;
+    }
+    Ok(data)
 }
 
 #[pymethods]
@@ -242,9 +279,14 @@ impl Map {
     ///     Keep only these columns (names after renaming).
     /// source : dict, optional
     ///     Provenance to record in the manifest: name (required), version, url, sha256, note.
+    /// split : dict, optional
+    ///     The CSV is reported for larger units (``id_col`` holds unit ids): split it down
+    ///     to blocks first. Same keys as :meth:`disaggregate`'s ``split``.
     ///
-    /// Returns a dict: matched_rows, unmatched_rows, blocks_without_data, added, replaced.
-    #[pyo3(signature = (path, id_col="GEOID", rename=None, include=None, source=None))]
+    /// Returns a dict: matched_rows, unmatched_rows, blocks_without_data, added, replaced
+    /// (and ``split``, the split report, with ``split``).
+    #[pyo3(signature = (path, id_col="GEOID", rename=None, include=None, source=None, split=None))]
+    #[allow(clippy::too_many_arguments)]
     pub fn add_block_csv<'py>(
         &mut self,
         py: Python<'py>,
@@ -253,11 +295,18 @@ impl Map {
         rename: Option<std::collections::HashMap<String, String>>,
         include: Option<Vec<String>>,
         source: Option<&Bound<'py, PyDict>>,
+        split: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let source = source_from_dict(source)?;
+        let mut source = source_from_dict(source)?;
+        let split = split.map(crate::sources::split_from_py).transpose()?;
         let path = std::path::PathBuf::from(path);
-        let mut data = py.allow_threads(|| openmander_core::BlockData::read_csv(&path, id_col))
-            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let file = std::fs::File::open(&path)
+            .map_err(|e| PyValueError::new_err(format!("open {}: {e}", path.display())))?;
+        let mut data = py.allow_threads(|| if split.is_some() {
+            openmander_core::BlockData::read_unit_csv_from(file, id_col)
+        } else {
+            openmander_core::BlockData::read_csv_from(file, id_col)
+        }).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         if let Some(renames) = rename {
             data.rename(&renames).map_err(|e| PyValueError::new_err(e.to_string()))?;
         }
@@ -270,9 +319,66 @@ impl Map {
             data.select(&keep);
         }
         let map = self.inner_mut()?;
-        let report = map.add_block_data(&data, source)
+        let mut split_report = None;
+        if let Some(split) = &split {
+            let (blocks, report) = py.allow_threads(|| split.apply(map, &data))
+                .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+            if let Some(src) = &mut source {
+                let line = split.describe(&report);
+                src.note = Some(match src.note.take() { Some(n) => format!("{n}; {line}"), None => line });
+            }
+            data = blocks;
+            split_report = Some(report);
+        }
+        let mut report = map.add_block_data(&data, source)
             .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        report.split = split_report;
         report_to_dict(py, &report)
+    }
+
+    /// Split unit-level data (precincts, VTDs, counties, ...) down to this map's blocks
+    /// without adding it. Each block gets ``value * w_block / w_unit`` of its unit's value;
+    /// integer columns are rounded so every unit total is kept exactly.
+    ///
+    /// Parameters
+    /// ----------
+    /// unit_ids : list[str]
+    ///     One unit id per row (VTD GEOIDs, county FIPS, or crosswalk unit ids).
+    /// columns : dict[str, sequence]
+    ///     Column name → values, one per row.
+    /// split : dict
+    ///     ``level``: "county", "tract", "group", "vtd" (the map's own layers) or
+    ///     "precinct" (units from ``crosswalk``); ``crosswalk``: {"path", "unit_col",
+    ///     "block_col" (default "GEOID20"), "member"} for "precinct"; ``weight``: a block
+    ///     series (default "V_20_VAP_Total"), "uniform", "area", or {series: coefficient};
+    ///     ``remap``: {data unit id: crosswalk unit id}; ``unmatched``: "error" (default) or
+    ///     "drop"; ``rounding``: "hamilton" (default) or "none".
+    ///
+    /// Returns a dict: ``geo_ids`` (block GEOIDs), ``columns`` (name → list), ``report``.
+    pub fn disaggregate<'py>(
+        &self,
+        py: Python<'py>,
+        unit_ids: Vec<String>,
+        columns: &Bound<'py, PyDict>,
+        split: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let data = columns_to_data(unit_ids, columns)?;
+        let split = crate::sources::split_from_py(split)?;
+        let map = &self.inner;
+        let (blocks, report) = py.allow_threads(|| split.apply(map, &data))
+            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let cols = PyDict::new_bound(py);
+        for name in blocks.series_names() {
+            match blocks.int_column(&name) {
+                Some(v) => cols.set_item(&name, v.to_vec())?,
+                None => cols.set_item(&name, blocks.f64_column(&name).expect("column").to_vec())?,
+            }
+        }
+        let out = PyDict::new_bound(py);
+        out.set_item("geo_ids", blocks.geo_ids().to_vec())?;
+        out.set_item("columns", cols)?;
+        out.set_item("report", split_report_to_dict(py, &report)?)?;
+        Ok(out)
     }
 
     /// Add block-level columns given in memory, summing them into every higher layer.
@@ -298,24 +404,7 @@ impl Map {
         source: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let source = source_from_dict(source)?;
-        let mut data = openmander_core::BlockData::new(geo_ids);
-        for (name, values) in columns.iter() {
-            let name: String = name.extract()?;
-            let values: &Bound<'py, PyAny> = &values;
-            // Prefer integers; fall back to floats (e.g. a float NumPy array).
-            let added = match values.extract::<Vec<i64>>() {
-                Ok(ints) => {
-                    let ints = ints.into_iter()
-                        .map(|v| i32::try_from(v).map_err(|_| PyValueError::new_err(format!(
-                            "column {name}: value {v} does not fit in a 32-bit integer"))))
-                        .collect::<PyResult<Vec<i32>>>()?;
-                    data.add_int(name, ints)
-                }
-                Err(_) => data.add_f64(name.clone(), values.extract::<Vec<f64>>().map_err(|_| PyValueError::new_err(
-                    format!("column {name} must be a sequence of numbers")))?),
-            };
-            added.map_err(|e| PyValueError::new_err(e.to_string()))?;
-        }
+        let data = columns_to_data(geo_ids, columns)?;
         let map = self.inner_mut()?;
         let report = map.add_block_data(&data, source)
             .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
@@ -374,7 +463,11 @@ impl Map {
     ///     CSV inside the zip, if it has several.
     /// version, note : str, optional
     ///     Provenance recorded in the manifest.
-    #[pyo3(signature = (path, year=None, offices=None, id_col="GEOID20", member=None, version=None, note=None, verbose=0))]
+    /// split : dict, optional
+    ///     For files reported for precincts or other units (not blocks): how to split them
+    ///     down to blocks. Same keys as :meth:`disaggregate`'s ``split``; set ``id_col`` to
+    ///     the unit id column (e.g. "UNIQUE_ID").
+    #[pyo3(signature = (path, year=None, offices=None, id_col="GEOID20", member=None, version=None, note=None, split=None, verbose=0))]
     #[allow(clippy::too_many_arguments)]
     pub fn add_rdh_data<'py>(
         &mut self,
@@ -386,11 +479,13 @@ impl Map {
         member: Option<String>,
         version: Option<String>,
         note: Option<String>,
+        split: Option<&Bound<'py, PyAny>>,
         verbose: u8,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let split = split.map(crate::sources::split_from_py).transpose()?;
         let source = openmander_core::BlockSource::RdhBlock {
             path: path.into(), member, id_col: id_col.to_string(), year,
-            offices: offices.unwrap_or_default(), version, note,
+            offices: offices.unwrap_or_default(), version, note, split,
         };
         let reports = self.run_sources(py, &[source], false, None, false, verbose)?;
         reports.get_item(0)

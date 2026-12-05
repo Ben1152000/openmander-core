@@ -78,7 +78,8 @@ impl Default for Weight {
 }
 
 /// What to do with data rows whose unit has no blocks in the crosswalk.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Unmatched {
     /// Fail, listing the units (default).
     #[default]
@@ -88,7 +89,8 @@ pub enum Unmatched {
 }
 
 /// Integer rounding of the split values.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Rounding {
     /// Largest remainder per unit and column: integer columns stay integers and every
     /// unit total is kept exactly (default).

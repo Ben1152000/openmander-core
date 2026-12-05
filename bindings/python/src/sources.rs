@@ -36,6 +36,15 @@ pub(crate) fn sources_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Vec<BlockSourc
     }).collect()
 }
 
+/// Convert a `split` dict (same keys as the spec's `split` table) into a SplitSpec.
+pub(crate) fn split_from_py(obj: &Bound<'_, PyAny>) -> PyResult<openmander_core::sources::SplitSpec> {
+    let json = PyModule::import_bound(obj.py(), "json")?;
+    let kwargs = pyo3::types::PyDict::new_bound(obj.py());
+    kwargs.set_item("default", obj.py().eval_bound("str", None, None)?)?;
+    let text: String = json.call_method("dumps", (obj,), Some(&kwargs))?.extract()?;
+    serde_json::from_str(&text).map_err(|e| PyValueError::new_err(format!("split: {e}")))
+}
+
 /// Convert sources into a list of dicts.
 pub(crate) fn sources_to_py<'py>(py: Python<'py>, sources: &[BlockSource]) -> PyResult<Bound<'py, PyList>> {
     let text = serde_json::to_string(sources)

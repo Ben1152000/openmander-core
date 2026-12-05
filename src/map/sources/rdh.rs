@@ -139,6 +139,66 @@ pub(crate) fn read_rdh_block_csv(
     Ok(data)
 }
 
+/// Contest → candidate columns `(header, party)`.
+pub(crate) type Contests = BTreeMap<String, Vec<(String, Party)>>;
+
+/// Read an RDH file reported for larger units (e.g. precincts) as candidate-level counts,
+/// to be split to blocks before [`contests_from_candidates`]. Ids are kept as they are.
+pub(crate) fn read_rdh_candidates(
+    reader: &mut dyn Read,
+    id_col: &str,
+    year: Option<u16>,
+    offices: &BTreeMap<String, String>,
+) -> Result<(BlockData, Contests)> {
+    let mut rdr = csv::ReaderBuilder::new().has_headers(true).from_reader(reader);
+    let headers: Vec<String> = rdr.headers().context("failed to read CSV headers")?
+        .iter().map(|s| s.trim().trim_start_matches('\u{feff}').to_string()).collect();
+    let id_idx = headers.iter().position(|h| h == id_col)
+        .ok_or_else(|| anyhow!("RDH file has no id column '{id_col}'"))?;
+    let by_index = parse_columns(&headers, year, offices)?;
+    ensure!(!by_index.is_empty(), "RDH file has no recognized statewide or US House contest columns");
+
+    let cols: Vec<usize> = by_index.values().flatten().map(|&(i, _)| i).collect();
+    let mut ids = Vec::new();
+    let mut values: Vec<Vec<i32>> = vec![Vec::new(); cols.len()];
+    let mut record = csv::StringRecord::new();
+    while rdr.read_record(&mut record).context("failed to read CSV record")? {
+        ids.push(record.get(id_idx).unwrap_or("").trim().to_string());
+        for (k, &i) in cols.iter().enumerate() {
+            let v: f64 = record.get(i).unwrap_or("").trim().parse().unwrap_or(0.0);
+            values[k].push(v.round() as i32);
+        }
+    }
+    let mut data = BlockData::new(ids);
+    for (&i, vals) in cols.iter().zip(values) { data.add_int(headers[i].clone(), vals)? }
+    let contests = by_index.into_iter()
+        .map(|(c, cands)| (c, cands.into_iter().map(|(i, p)| (headers[i].clone(), p)).collect()))
+        .collect();
+    Ok((data, contests))
+}
+
+/// Sum candidate columns of block data into `E_<YY>_<OFFICE>_{Dem,Rep,Total}` series.
+pub(crate) fn contests_from_candidates(blocks: &BlockData, contests: &Contests) -> Result<BlockData> {
+    let mut data = BlockData::new(blocks.geo_ids().to_vec());
+    let n = blocks.len();
+    for (contest, cands) in contests {
+        let mut sums = [vec![0i32; n], vec![0i32; n], vec![0i32; n]];
+        for (name, party) in cands {
+            let col = blocks.int_column(name)
+                .ok_or_else(|| anyhow!("candidate column {name} was not split to integer counts"))?;
+            for (b, &v) in col.iter().enumerate() {
+                sums[2][b] += v;
+                match party { Party::Dem => sums[0][b] += v, Party::Rep => sums[1][b] += v, Party::Other => {} }
+            }
+        }
+        let [dem, rep, total] = sums;
+        if cands.iter().any(|(_, p)| *p == Party::Dem) { data.add_int(format!("{contest}_Dem"), dem)? }
+        if cands.iter().any(|(_, p)| *p == Party::Rep) { data.add_int(format!("{contest}_Rep"), rep)? }
+        data.add_int(format!("{contest}_Total"), total)?;
+    }
+    Ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +274,20 @@ mod tests {
         assert_eq!(col("E_24_PRES_Rep"), vec![5, 3]);
         assert_eq!(col("E_24_PRES_Total"), vec![16, 3]);
         assert_eq!(col("E_24_CONG_Total"), vec![7, 1]);
+    }
+
+    #[test]
+    fn candidates_then_contests() {
+        let csv = "UNIQUE_ID,County,G26USSDCOO,G26USSRKAT,G26USSLXYZ,GCONALDMCB\nKent-:-1,Kent,10,5,1,9\n";
+        let (units, contests) = read_rdh_candidates(&mut csv.as_bytes(), "UNIQUE_ID", None, &BTreeMap::new()).unwrap();
+        assert_eq!(units.geo_ids(), &["Kent-:-1".to_string()]);
+        assert_eq!(units.series_names().len(), 4);
+        let data = contests_from_candidates(&units, &contests).unwrap();
+        let col = |name: &str| data.int_column(name).unwrap().to_vec();
+        assert_eq!(col("E_26_SEN_Dem"), vec![10]);
+        assert_eq!(col("E_26_SEN_Rep"), vec![5]);
+        assert_eq!(col("E_26_SEN_Total"), vec![16]);
+        assert_eq!(col("E_26_CONG_Dem"), vec![9]);
+        assert!(data.int_column("E_26_CONG_Rep").is_none());
     }
 }

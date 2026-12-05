@@ -64,6 +64,8 @@ pub struct AddBlockDataReport {
     pub added: Vec<String>,
     /// Series that already existed and were overwritten.
     pub replaced: Vec<String>,
+    /// For sources split down from larger units, what the split did.
+    pub split: Option<crate::map::DisaggregateReport>,
 }
 
 /// Zero-pad an all-digit GEOID shorter than 15 characters (CSV readers often drop

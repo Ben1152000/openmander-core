@@ -57,6 +57,11 @@ def apply_state_sources(mp, state_code: str, *, reset: bool, refresh: bool = Fal
         print(f"  {label}: +{len(r['added'])} new, {len(r['replaced'])} replaced series; "
               f"{r['matched_rows']} rows matched, {r['unmatched_rows']} unmatched, "
               f"{r['blocks_without_data']} blocks without data")
+        if "split" in r:
+            sp = r["split"]
+            dropped = f" (dropped: {', '.join(sp['dropped_units'])})" if sp["dropped_units"] else ""
+            print(f"    split: {sp['matched_units']} of {sp['data_units']} units matched{dropped}; "
+                  f"{len(sp['uniform_units'])} split equally")
 
 
 def split_large_files(pack_dir: Path, chunk_size: int = CHUNK_SIZE) -> None:

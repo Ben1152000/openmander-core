@@ -446,7 +446,11 @@ a unit whose blocks all weigh 0 is split equally. Integer columns use largest-re
 (Hamilton) rounding per unit and column, so unit totals are exact. Units with no blocks are an
 error unless `remap`ped or dropped (`Unmatched::Drop`, listed with their totals in the
 `DisaggregateReport`). Read unit tables with `BlockData::read_unit_csv_from`, which does not
-pad ids.
+pad ids. In sources, a `split` table (`sources::SplitSpec`: `level`, `crosswalk`, `weight`,
+`remap`, `unmatched`, `rounding`) on `rdh_block`/`csv` does this before `add_block_data`; RDH
+files split each candidate column first and sum contests afterwards, so Dem + Rep never
+exceeds Total in a block. Python: `Map.disaggregate(unit_ids, columns, split)`, and `split=` on
+`add_rdh_data` / `add_block_csv`.
 
 ### 3.2 Tabular data — CSV (`src/io/csv/pack.rs`)
 

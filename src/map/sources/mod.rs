@@ -15,18 +15,23 @@
 //! path = "~/Downloads/tx_2024_gen_2020_blocks.zip"
 //! year = 24
 //! ```
+//!
+//! `rdh_block` and `csv` sources reported for larger units (precincts, VTDs, counties)
+//! take a `split` table ([`SplitSpec`]) and are split down to blocks first.
 
 mod cache;
 mod rdh;
+mod split;
 
 use std::{collections::BTreeMap, path::{Path, PathBuf}};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::map::{AddBlockDataReport, BlockData, DataSource, Map};
+use crate::map::{AddBlockDataReport, BlockData, DataSource, DisaggregateReport, Map};
 
 pub use rdh::OFFICES as RDH_OFFICES;
+pub use split::{CrosswalkSpec, SplitLevel, SplitSpec, WeightSpec};
 
 /// Default Dave's Redistricting block-data release.
 pub const DRA_DEFAULT_VERSION: &str = "v06";
@@ -75,8 +80,10 @@ pub enum BlockSource {
         #[serde(default = "default_dra_version")]
         version: String,
     },
-    /// Redistricting Data Hub election results disaggregated to 2020 blocks, from a local
-    /// CSV or zip (RDH downloads need an account).
+    /// Redistricting Data Hub election results from a local CSV or zip (RDH downloads need
+    /// an account). Block-level files are used as they are; files reported for precincts
+    /// or other units need a `split`.
+    #[serde(alias = "rdh")]
     RdhBlock {
         path: PathBuf,
         /// CSV inside a zip, if it has several.
@@ -94,6 +101,9 @@ pub enum BlockSource {
         version: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// Split unit-level results (e.g. precincts) down to blocks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split: Option<SplitSpec>,
     },
     /// Any block CSV whose columns are (after `rename`) already in openmander naming.
     /// Give exactly one of `path` (local CSV or zip) or `url` (downloaded and cached).
@@ -117,6 +127,9 @@ pub enum BlockSource {
         version: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// Split unit-level columns down to blocks (`id_col` then holds unit ids).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split: Option<SplitSpec>,
     },
 }
 
@@ -148,7 +161,7 @@ impl BlockSource {
     pub fn rdh_block(path: impl Into<PathBuf>) -> Self {
         Self::RdhBlock {
             path: path.into(), member: None, id_col: default_rdh_id_col(), year: None,
-            offices: BTreeMap::new(), version: None, note: None,
+            offices: BTreeMap::new(), version: None, note: None, split: None,
         }
     }
 
@@ -197,20 +210,22 @@ impl BlockSource {
     /// Expand `~` and resolve relative local paths against `base`.
     pub fn resolve_paths(self, base: &Path) -> Self {
         match self {
-            Self::RdhBlock { path, member, id_col, year, offices, version, note } => Self::RdhBlock {
+            Self::RdhBlock { path, member, id_col, year, offices, version, note, split } => Self::RdhBlock {
                 path: cache::resolve_path(&path, Some(base)), member, id_col, year, offices, version, note,
+                split: split.map(|s| s.resolve_paths(base)),
             },
-            Self::Csv { name, path, url, member, id_col, rename, include, version, note } => Self::Csv {
+            Self::Csv { name, path, url, member, id_col, rename, include, version, note, split } => Self::Csv {
                 name, path: path.map(|p| cache::resolve_path(&p, Some(base))), url, member, id_col,
-                rename, include, version, note,
+                rename, include, version, note, split: split.map(|s| s.resolve_paths(base)),
             },
             other => other,
         }
     }
 
-    /// Fetch/read the table and its provenance. `state` is the two-letter code (needed by
-    /// sources that download per-state files).
-    pub fn load(&self, state: Option<&str>, opts: &SourceOptions) -> Result<(BlockData, DataSource)> {
+    /// Fetch/read the table for `map` (its state picks per-state downloads; its blocks are
+    /// the target of a `split`), with its provenance and, for split sources, the split report.
+    pub fn load(&self, map: &Map, opts: &SourceOptions) -> Result<(BlockData, DataSource, Option<DisaggregateReport>)> {
+        let state = map.state_abbr.as_deref();
         match self {
             Self::Dra { dataset, version } => {
                 let state = state.ok_or_else(|| anyhow!(
@@ -230,36 +245,48 @@ impl BlockSource {
                     url: Some(url),
                     sha256: Some(cache::sha256_file(&zip)?),
                     ..Default::default()
-                }))
+                }, None))
             }
-            Self::RdhBlock { path, member, id_col, year, offices, version, note } => {
+            Self::RdhBlock { path, member, id_col, year, offices, version, note, split } => {
                 let path = cache::resolve_path(path, None);
-                let data = cache::with_csv_reader(&path, member.as_deref(), None, |r| {
-                    rdh::read_rdh_block_csv(r, id_col, *year, offices)
-                }).with_context(|| format!("read RDH file {}", path.display()))?;
+                let (data, report) = match split {
+                    None => (cache::with_csv_reader(&path, member.as_deref(), None, |r| {
+                        rdh::read_rdh_block_csv(r, id_col, *year, offices)
+                    }).with_context(|| format!("read RDH file {}", path.display()))?, None),
+                    Some(split) => {
+                        // Split each candidate, then sum contests, so Dem + Rep <= Total per block.
+                        let (units, contests) = cache::with_csv_reader(&path, member.as_deref(), None, |r| {
+                            rdh::read_rdh_candidates(r, id_col, *year, offices)
+                        }).with_context(|| format!("read RDH file {}", path.display()))?;
+                        let (blocks, report) = split.apply(map, &units)?;
+                        (rdh::contests_from_candidates(&blocks, &contests)?, Some(report))
+                    }
+                };
                 if opts.verbose > 0 {
                     eprintln!("[sources] {}: {:?}", path.display(), data.series_names());
                 }
+                let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let mut note = note.clone().unwrap_or_else(|| format!("Redistricting Data Hub file {file}"));
+                if let (Some(split), Some(report)) = (split, &report) {
+                    note = format!("{note}; {}", split.describe(report));
+                }
                 Ok((data, DataSource {
-                    name: "rdh/block-election".to_string(),
+                    name: if split.is_some() { "rdh/election" } else { "rdh/block-election" }.to_string(),
                     version: version.clone(),
                     url: None,
                     sha256: Some(cache::sha256_file(&path)?),
-                    note: Some(note.clone().unwrap_or_else(|| format!(
-                        "Redistricting Data Hub file {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ))),
+                    note: Some(note),
                     series: Vec::new(),
-                }))
+                }, report))
             }
-            Self::Csv { name, path, url, member, id_col, rename, include, version, note } => {
+            Self::Csv { name, path, url, member, id_col, rename, include, version, note, split } => {
                 let file = match (path, url) {
                     (Some(p), None) => cache::resolve_path(p, None),
                     (None, Some(u)) => cache::fetch(u, &format!("csv/{}", state.unwrap_or("any")), opts)?,
                     _ => bail!("csv source {name:?}: give exactly one of `path` or `url`"),
                 };
                 let mut data = cache::with_csv_reader(&file, member.as_deref(), None, |r| {
-                    BlockData::read_csv_from(r, id_col)
+                    if split.is_some() { BlockData::read_unit_csv_from(r, id_col) } else { BlockData::read_csv_from(r, id_col) }
                 }).with_context(|| format!("read {}", file.display()))?;
                 if !rename.is_empty() {
                     data.rename(&rename.clone().into_iter().collect())?;
@@ -270,14 +297,25 @@ impl BlockSource {
                     ensure!(missing.is_empty(), "csv source {name:?}: include lists columns not in the file: {missing:?}");
                     data.select(&keep.iter().cloned().collect());
                 }
+                let mut note = note.clone();
+                let report = match split {
+                    None => None,
+                    Some(split) => {
+                        let (blocks, report) = split.apply(map, &data)?;
+                        data = blocks;
+                        let line = split.describe(&report);
+                        note = Some(match note { Some(n) => format!("{n}; {line}"), None => line });
+                        Some(report)
+                    }
+                };
                 Ok((data, DataSource {
                     name: name.clone(),
                     version: version.clone(),
                     url: url.clone(),
                     sha256: Some(cache::sha256_file(&file)?),
-                    note: note.clone(),
+                    note,
                     series: Vec::new(),
-                }))
+                }, report))
             }
         }
     }
@@ -287,8 +325,10 @@ impl Map {
     /// Load `source` and add it with [`Map::add_block_data`] (replacing same-named series
     /// and recording the source in the manifest).
     pub fn add_source(&mut self, source: &BlockSource, opts: &SourceOptions) -> Result<AddBlockDataReport> {
-        let (data, provenance) = source.load(self.state_abbr.as_deref(), opts)?;
-        self.add_block_data(&data, Some(provenance))
+        let (data, provenance, split) = source.load(self, opts)?;
+        let mut report = self.add_block_data(&data, Some(provenance))?;
+        report.split = split;
+        Ok(report)
     }
 
     /// Add `sources` in order. With `reset`, every non-geometry series (and the recorded
@@ -312,6 +352,12 @@ impl Map {
                     source.describe(), report.added.len(), report.replaced.len(),
                     report.matched_rows, report.unmatched_rows,
                 );
+                if let Some(split) = &report.split {
+                    eprintln!(
+                        "[sources]   split: {} of {} units matched, {} dropped, {} split equally",
+                        split.matched_units, split.data_units, split.dropped_units.len(), split.uniform_units.len(),
+                    );
+                }
             }
             Ok(report)
         }).collect()
@@ -384,6 +430,45 @@ mod tests {
     }
 
     #[test]
+    fn spec_split_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("DE.toml");
+        std::fs::write(&p, r#"
+            [[source]]
+            adapter = "rdh"
+            path = "prec.zip"
+            id_col = "UNIQUE_ID"
+            split = { level = "precinct", unmatched = "drop", remap = { OLD = "NEW" }, crosswalk = { path = "blocks.zip", unit_col = "PRECINCTID" } }
+
+            [[source]]
+            adapter = "csv"
+            name = "vtd"
+            path = "vtd.csv"
+            split = { level = "vtd", weight = { V_20_VAP_Total = 1, GQ = -1 }, rounding = "none" }
+        "#).unwrap();
+        let sources = BlockSource::load_spec(&p).unwrap();
+        let BlockSource::RdhBlock { split: Some(split), .. } = &sources[0] else { panic!("{:?}", sources[0]) };
+        assert_eq!(split.level, SplitLevel::Precinct);
+        assert_eq!(split.unmatched, crate::map::Unmatched::Drop);
+        let cw = split.crosswalk.as_ref().unwrap();
+        assert_eq!(cw.path, dir.path().join("blocks.zip"));
+        assert_eq!(cw.block_col, "GEOID20");
+        assert_eq!(split.weight, WeightSpec::default());
+        let BlockSource::Csv { split: Some(split), .. } = &sources[1] else { panic!() };
+        assert_eq!(split.weight, WeightSpec::Linear(BTreeMap::from([("GQ".into(), -1.0), ("V_20_VAP_Total".into(), 1.0)])));
+        assert_eq!(split.rounding, crate::map::Rounding::None);
+        // Round trip through JSON (the Python dict form).
+        let json = serde_json::to_string(&sources).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<BlockSource>>(&json).unwrap(), sources);
+
+        std::fs::write(&p, "[[source]]\nadapter = \"csv\"\nname = \"x\"\npath = \"x.csv\"\nsplit = { level = \"vtd\", wieght = \"area\" }\n").unwrap();
+        assert!(BlockSource::load_spec(&p).is_err());
+        let bad = SplitSpec { crosswalk: None, ..split.clone() };
+        let bad = SplitSpec { level: SplitLevel::Precinct, ..bad };
+        assert!(bad.to_disaggregation().is_err());
+    }
+
+    #[test]
     fn spec_rejects_unknown_keys_and_adapters() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("x.toml");
@@ -417,9 +502,9 @@ mod tests {
         let src = BlockSource::Csv {
             name: "mine".into(), path: Some(zip_path), url: None, member: None, id_col: "GEOID".into(),
             rename: BTreeMap::from([("A".into(), "X".into())]), include: Some(vec!["X".into(), "C".into()]),
-            version: None, note: None,
+            version: None, note: None, split: None,
         };
-        let (data, prov) = src.load(None, &SourceOptions::default()).unwrap();
+        let (data, prov, _) = src.load(&Map::default(), &SourceOptions::default()).unwrap();
         assert_eq!(data.series_names(), vec!["X", "C"]);
         assert_eq!(data.int_column("X"), Some(&[1][..]));
         assert_eq!(prov.name, "mine");
@@ -428,7 +513,7 @@ mod tests {
 
     #[test]
     fn dra_needs_state() {
-        let err = BlockSource::dra(DraDataset::Election).load(None, &SourceOptions::default()).unwrap_err();
+        let err = BlockSource::dra(DraDataset::Election).load(&Map::default(), &SourceOptions::default()).unwrap_err();
         assert!(err.to_string().contains("state"));
     }
 }

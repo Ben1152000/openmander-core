@@ -7,7 +7,7 @@
 
 use std::{fs::File, io::Write, path::{Path, PathBuf}, time::Duration};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{blocking::{Client, Response}, header};
 use sha2::{Digest, Sha256};
 
@@ -143,39 +143,62 @@ pub(crate) fn fetch_rdh(file: &str, opts: &SourceOptions) -> Result<PathBuf> {
         .query(&[("username", user.as_str()), ("password", pass.as_str())])
         .send()
         .map_err(|e| anyhow!("RDH download of {file} failed: {}", e.without_url()))?;
+
+    // Read the start of the body first, so a non-file answer (an error message, a login
+    // page) can be reported instead of saved.
+    let mut head = Vec::with_capacity(4096);
+    {
+        use std::io::Read;
+        (&mut resp).take(4096).read_to_end(&mut head)
+            .map_err(|e| anyhow!("RDH download of {file} failed while reading: {e}"))?;
+    }
+    let status = resp.status();
+    let looks_right = if file.to_ascii_lowercase().ends_with(".zip") {
+        head.starts_with(b"PK")
+    } else {
+        !head.is_empty()
+    };
+    if !status.is_success() || !looks_right {
+        let content_type = resp.headers().get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
+        // The final URL after redirects, without its query string (which may hold the login
+        // or a signed token).
+        let final_url = { let u = resp.url(); format!("{}{}", u.host_str().unwrap_or(""), u.path()) };
+        let snippet = redact(&String::from_utf8_lossy(&head), &[&user, &pass]);
+        let snippet: String = snippet.chars()
+            .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+            .take(500).collect();
+        bail!(
+            "RDH did not return {file} (HTTP {status}, content type {content_type}, from {final_url}). \
+             This usually means the file name is wrong, the login was rejected, or the account \
+             does not have RDH API access yet. Response starts with:\n{}",
+            snippet.trim()
+        );
+    }
     drop((user, pass));
 
-    let status = resp.status();
-    if !status.is_success() {
-        bail!(
-            "RDH download of {file} failed with HTTP {status}. Check that the file name is right \
-             and that the account has RDH API access."
-        );
-    }
-    let is_html = resp.headers().get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("text/html"));
-    if is_html {
-        bail!(
-            "RDH returned a web page instead of {file}: the login was rejected or the account \
-             does not have API access (request it at redistrictingdatahub.org)."
-        );
-    }
-
     let mut tmp = tempfile::NamedTempFile::new_in(dir).context("create temp file")?;
+    tmp.write_all(&head)?;
     std::io::copy(&mut resp, &mut tmp)
         .map_err(|e| anyhow!("RDH download of {file} failed while reading: {e}"))?;
     tmp.as_file().sync_all().ok();
-    if file.to_ascii_lowercase().ends_with(".zip") {
-        let mut magic = [0u8; 2];
-        use std::io::{Read, Seek};
-        let f = tmp.as_file_mut();
-        f.rewind()?;
-        let n = f.read(&mut magic)?;
-        ensure!(n == 2 && &magic == b"PK", "RDH response for {file} is not a zip file");
-    }
     tmp.persist(&dest).with_context(|| format!("write {}", dest.display()))?;
     Ok(dest)
+}
+
+/// Replace every occurrence of each secret (raw and URL-encoded) in `text` with `***`.
+fn redact(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for &secret in secrets {
+        if secret.is_empty() { continue }
+        let encoded: String = reqwest::Url::parse_with_params("http://x/", &[("v", secret)])
+            .ok().and_then(|u| u.query().map(|q| q.trim_start_matches("v=").to_string()))
+            .unwrap_or_default();
+        for form in [secret.to_string(), encoded.clone(), encoded.replace('+', "%20")] {
+            if !form.is_empty() { out = out.replace(&form, "***") }
+        }
+    }
+    out
 }
 
 /// SHA-256 of a file, hex encoded.
@@ -234,4 +257,15 @@ pub(crate) fn with_csv_reader<T>(
     };
     let mut entry = archive.by_name(&name)?;
     f(&mut entry)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn redact_hides_raw_and_encoded_secrets() {
+        let text = "user=me@x.org pass=a b&c url=?username=me%40x.org&password=a+b%26c or a%20b%26c";
+        let out = super::redact(text, &["me@x.org", "a b&c"]);
+        assert!(!out.contains("me@x.org") && !out.contains("me%40x.org"), "{out}");
+        assert!(!out.contains("a b&c") && !out.contains("a+b%26c") && !out.contains("a%20b%26c"), "{out}");
+    }
 }

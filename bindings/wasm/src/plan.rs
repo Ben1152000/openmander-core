@@ -72,6 +72,14 @@ fn default_batch_size()       -> usize { 1_000 }
 pub struct WasmPlan {
     inner: openmander_core::Plan,
     map: Arc<openmander_core::Map>, // keep map alive like your Python wrapper does
+    observation: Option<ObservationConfig>,
+}
+
+// Read-only observer configuration, independent of the optimizer's state.
+struct ObservationConfig {
+    json: String,
+    metrics: Vec<openmander_core::Metric>,
+    weights: Vec<f64>,
 }
 
 #[wasm_bindgen]
@@ -80,7 +88,7 @@ impl WasmPlan {
     pub fn new(map: &WasmMap, num_districts: u32) -> Result<WasmPlan, JsValue> {
         let arc = map.inner_arc();
         let plan = openmander_core::Plan::new(arc.clone(), num_districts).map_err(js_err)?;
-        Ok(WasmPlan { inner: plan, map: arc })
+        Ok(WasmPlan { inner: plan, map: arc, observation: None })
     }
 
     pub fn num_districts(&self) -> u32 {
@@ -211,6 +219,34 @@ impl WasmPlan {
         Reflect::set(&obj, &"avg_prob".into(),     &avg_prob.into())    .unwrap();
         Reflect::set(&obj, &"any_accepted".into(), &any_accepted.into()).unwrap();
         Ok(obj.into())
+    }
+
+    /// Read the exact configured metric scores without advancing or changing the plan.
+    /// Parsed metrics are cached; evaluation uses existing per-district aggregates.
+    pub fn anneal_metrics_from_json(&mut self, config_json: String) -> Result<JsValue, JsValue> {
+        if self.observation.as_ref().map(|o| o.json.as_str()) != Some(config_json.as_str()) {
+            let config: AnnealConfig = serde_json::from_str(&config_json)
+                .map_err(|e| js_err(format!("Invalid anneal config: {e}")))?;
+            let first = config.objectives.into_iter().next()
+                .ok_or_else(|| js_err("Observation requires an objective"))?;
+            let metrics: Vec<_> = first.metrics.into_iter().map(MetricConfig::into_metric).collect();
+            let weights = first.weights.unwrap_or_else(|| vec![1.0; metrics.len()]);
+            if metrics.len() != weights.len() {
+                return Err(js_err("Metric and weight counts must match"));
+            }
+            self.observation = Some(ObservationConfig { json: config_json, metrics, weights });
+        }
+        let observer = self.observation.as_ref().unwrap();
+        let scores: Vec<f64> = observer.metrics.iter()
+            .map(|metric| self.inner.compute_metric_score(metric)).collect();
+        let total_weight: f64 = observer.weights.iter().sum();
+        let objective = if total_weight > 0.0 {
+            scores.iter().zip(&observer.weights).map(|(score, weight)| score * weight).sum::<f64>() / total_weight
+        } else { 0.0 };
+        let result = Object::new();
+        Reflect::set(&result, &"objective".into(), &objective.into())?;
+        Reflect::set(&result, &"metric_scores".into(), &serde_wasm_bindgen::to_value(&scores)?)?;
+        Ok(result.into())
     }
 
     /// Run simulated annealing optimization with a JSON config.

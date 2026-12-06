@@ -46,14 +46,15 @@ impl Plan {
     #[inline] pub fn series(&self) -> HashSet<String> { self.partition.series() }
 
     /// Set the block assignments for the plan.
+    ///
+    /// Fails if the new assignments would add blocks to or remove blocks from a locked
+    /// district.
     #[inline]
     pub fn set_assignments(&mut self, assignments: HashMap<GeoId, u32>) -> Result<()> {
-        self.partition.set_assignments(
-            self.map.base()?.geo_ids().iter()
-                .map(|geo_id| assignments.get(geo_id).copied().unwrap_or(0))
-                .collect()
-        );
-        Ok(())
+        let assignments = self.map.base()?.geo_ids().iter()
+            .map(|geo_id| assignments.get(geo_id).copied().unwrap_or(0))
+            .collect();
+        self.set_assignments_vec(assignments)
     }
 
     /// Get raw block assignments as a flat `Vec<u32>` (index-aligned with units).
@@ -62,8 +63,118 @@ impl Plan {
     }
 
     /// Set assignments directly from a flat `Vec<u32>` (index-aligned with units).
+    ///
+    /// Fails if the length doesn't match the number of blocks, a district is out of range,
+    /// or the new assignments would add blocks to or remove blocks from a locked district.
     pub fn set_assignments_vec(&mut self, assignments: Vec<u32>) -> Result<()> {
+        anyhow::ensure!(
+            assignments.len() == self.partition.num_nodes(),
+            "expected {} assignments, got {}", self.partition.num_nodes(), assignments.len()
+        );
+        if let Some(&district) = assignments.iter().find(|&&d| d > self.num_districts) {
+            anyhow::bail!("district {} out of range [0, {}]", district, self.num_districts);
+        }
+        if let Some(district) = assignments.iter().enumerate()
+            .map(|(node, &new)| (self.partition.assignment(node), new))
+            .filter(|&(old, new)| old != new)
+            .flat_map(|(old, new)| [old, new])
+            .find(|&d| self.partition.is_locked(d))
+        {
+            anyhow::bail!("district {} is locked; unlock it before replacing its blocks", district);
+        }
         self.partition.set_assignments(assignments);
+        Ok(())
+    }
+
+    /// Lock or unlock a district. While locked, no blocks can be added to or removed from
+    /// it: painting skips it, and optimization algorithms treat it as fixed.
+    ///
+    /// District 0 (unassigned) can be locked too: unassigned blocks then stay unassigned
+    /// (e.g. water blocks left out of every district) and no block can be unassigned.
+    /// Randomizers and optimizers work around them, and anneal/tabu accept them.
+    pub fn set_district_locked(&mut self, district: u32, locked: bool) -> Result<()> {
+        self.ensure_lockable(district)?;
+        self.partition.set_locked(district, locked);
+        Ok(())
+    }
+
+    /// Whether a district is locked.
+    pub fn is_district_locked(&self, district: u32) -> Result<bool> {
+        self.ensure_lockable(district)?;
+        Ok(self.partition.is_locked(district))
+    }
+
+    /// The locked districts, in ascending order (0 = the unassigned district).
+    pub fn locked_districts(&self) -> Vec<u32> {
+        (0..=self.num_districts).filter(|&d| self.partition.is_locked(d)).collect()
+    }
+
+    /// Check that `district` is a real district (1-indexed; 0 = unassigned is rejected).
+    fn ensure_district(&self, district: u32) -> Result<()> {
+        anyhow::ensure!(
+            (1..=self.num_districts).contains(&district),
+            "district {} out of range [1, {}]", district, self.num_districts
+        );
+        Ok(())
+    }
+
+    /// Check that `district` can be locked (0 = unassigned through `num_districts`).
+    fn ensure_lockable(&self, district: u32) -> Result<()> {
+        anyhow::ensure!(
+            district <= self.num_districts,
+            "district {} out of range [0, {}]", district, self.num_districts
+        );
+        Ok(())
+    }
+
+    /// Check that painting into `district` is allowed (in range and not locked).
+    fn ensure_paintable(&self, district: u32) -> Result<()> {
+        anyhow::ensure!(
+            district <= self.num_districts,
+            "district {} out of range [0, {}]", district, self.num_districts
+        );
+        if self.partition.is_locked(district) {
+            if district == 0 { anyhow::bail!("the unassigned district is locked; unlock it before erasing blocks") }
+            anyhow::bail!("district {} is locked; unlock it before adding blocks", district);
+        }
+        Ok(())
+    }
+
+    /// Exact equalization assumes every district can reach the common target, which a
+    /// locked district can't, so it is refused while any real district is locked. A locked
+    /// district 0 is fine: exact equalization never moves unassigned blocks.
+    fn ensure_no_locks(&self, operation: &str) -> Result<()> {
+        let locked: Vec<u32> = self.locked_districts().into_iter().filter(|&d| d != 0).collect();
+        anyhow::ensure!(
+            locked.is_empty(),
+            "{} is not supported while districts are locked (locked: {:?})", operation, locked
+        );
+        Ok(())
+    }
+
+    /// Check that `series` is a column of the map's block data.
+    fn ensure_series(&self, series: &str) -> Result<()> {
+        anyhow::ensure!(self.partition.has_series(series), "series '{}' not found in map data", series);
+        Ok(())
+    }
+
+    /// Preconditions shared by the annealing and tabu optimizers.
+    /// Unassigned blocks are allowed if district 0 is locked (they stay put).
+    fn ensure_annealable(&self, operation: &str) -> Result<()> {
+        anyhow::ensure!(self.num_districts >= 2, "{} needs at least two districts", operation);
+        anyhow::ensure!(
+            self.partition.is_settled(),
+            "{} requires every block to be assigned to a district (or the unassigned district to be locked)",
+            operation
+        );
+        Ok(())
+    }
+
+    /// Check that every metric of `objective` can be evaluated on this map.
+    fn ensure_objective(&self, objective: &Objective) -> Result<()> {
+        for metric in objective.metrics() {
+            metric.validate(|s| self.partition.has_series(s))?;
+        }
         Ok(())
     }
 
@@ -104,7 +215,10 @@ impl Plan {
         objective.compute(&self.partition)
     }
 
-    /// Randomize partition into contiguous districts.
+    /// Randomize partition into contiguous districts. Locked districts keep their blocks.
+    ///
+    /// Assumes the unlocked blocks are connected: if locked districts split them into separate
+    /// regions, a region can be left unassigned, and annealing/tabu will then fail on the plan.
     pub fn randomize(&mut self) -> Result<()> {
         self.partition.random_seed_fill();
         Ok(())
@@ -114,6 +228,10 @@ impl Plan {
     ///
     /// Builds an MST with random edge weights plus penalties for precinct- and county-crossing
     /// edges, then greedily cuts subtrees from the leaves inward to form districts sized by `series`.
+    /// Locked districts keep their blocks.
+    ///
+    /// Assumes the unlocked blocks are connected: if locked districts split them into separate
+    /// regions, every region but one is assigned wholesale to the last unlocked district.
     pub fn randomize_minimize_county_splits(&mut self, series: &str) -> Result<()> {
         use std::collections::HashMap;
         use crate::map::GeoType;
@@ -135,6 +253,7 @@ impl Plan {
         let vtd_ids    = make_ids(GeoType::VTD);
         let county_ids = make_ids(GeoType::County);
 
+        self.ensure_series(series)?;
         self.partition.random_minimize_county_splits(series, &vtd_ids, &county_ids);
         Ok(())
     }
@@ -148,6 +267,7 @@ impl Plan {
     /// Returns `(blocks_moved, fallback_edges)` where `fallback_edges` is the
     /// number of spanning-tree edges for which no ILP solution was found.
     pub fn equalize_exact(&mut self, series: &str) -> Result<(usize, usize)> {
+        self.ensure_no_locks("exact equalization")?;
         let base    = self.map.base()?;
         let parents = base.parents();
 
@@ -160,6 +280,7 @@ impl Plan {
             })
             .collect();
 
+        self.ensure_series(series)?;
         let stats = self.partition.equalize_exact(series, &county_ids);
         Ok((stats.blocks_moved, stats.fallback_edges))
     }
@@ -168,6 +289,7 @@ impl Plan {
     /// summary of all edges and feasible net_flows to stdout, and return a
     /// one-line summary string.  Intended for development/debugging.
     pub fn equalize_exact_debug(&mut self, series: &str) -> Result<String> {
+        self.ensure_no_locks("exact equalization")?;
         let base    = self.map.base()?;
         let parents = base.parents();
 
@@ -180,21 +302,26 @@ impl Plan {
             })
             .collect();
 
+        self.ensure_series(series)?;
         Ok(self.partition.debug_equalization_graph(series, &county_ids))
     }
 
     /// Run one outer iteration of equalization. Returns `true` if all districts are within tolerance.
     pub fn equalize_step(&mut self, series: &str, tolerance: f64) -> Result<bool> {
+        self.ensure_series(series)?;
         Ok(self.partition.equalize_step(series, tolerance))
     }
 
     /// Equalize a weight series across districts using greedy swaps.
     pub fn equalize(&mut self, series: &str, tolerance: f64, max_iter: usize) -> Result<()> {
+        self.ensure_series(series)?;
         self.partition.equalize(series, tolerance, max_iter);
         Ok(())
     }
 
     pub fn anneal_balance(&mut self, series: &str, max_iter: usize, initial_temp: f64, final_temp: f64, boundary_factor: f64) -> Result<()> {
+        self.ensure_series(series)?;
+        self.ensure_annealable("anneal_balance")?;
         self.partition.anneal_balance(series, max_iter, initial_temp, final_temp, boundary_factor);
         Ok(())
     }
@@ -205,8 +332,11 @@ impl Plan {
         target_prob: f64,
         init_temp: f64,
         batch_size: usize,
-    ) -> f64 {
-        self.partition.tune_temperature(objective, target_prob, init_temp, batch_size)
+    ) -> Result<f64> {
+        self.ensure_annealable("tune_temperature")?;
+        self.ensure_objective(objective)?;
+        anyhow::ensure!(batch_size > 0, "batch_size must be > 0");
+        Ok(self.partition.tune_temperature(objective, target_prob, init_temp, batch_size))
     }
 
     /// Returns `(new_temp, avg_prob, any_accepted)`.
@@ -216,8 +346,11 @@ impl Plan {
         temperature: f64,
         cooling_rate: f64,
         chunk_size: usize,
-    ) -> (f64, f64, bool) {
-        self.partition.anneal_raw_chunk(objective, temperature, cooling_rate, chunk_size)
+    ) -> Result<(f64, f64, bool)> {
+        self.ensure_annealable("anneal")?;
+        self.ensure_objective(objective)?;
+        anyhow::ensure!(chunk_size > 0, "chunk_size must be > 0");
+        Ok(self.partition.anneal_raw_chunk(objective, temperature, cooling_rate, chunk_size))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -233,6 +366,18 @@ impl Plan {
         temp_search_batch_size: usize,
         batch_size: usize,
     ) -> Result<()> {
+        use anyhow::ensure;
+        self.ensure_annealable("anneal")?;
+        ensure!(!objectives.is_empty(), "must provide at least one objective");
+        for objective in objectives { self.ensure_objective(objective)?; }
+        ensure!(phase_start_probs.len() == objectives.len(), "must provide a start probability for each phase");
+        ensure!(phase_end_probs.len() == objectives.len(), "must provide an end probability for each phase");
+        ensure!(phase_cooling_rates.len() == objectives.len(), "must provide a cooling rate for each phase");
+        if let Some(i) = phase_cooling_rates.iter().position(|&r| !(r > 0.0 && r < 1.0)) {
+            anyhow::bail!("cooling rate for phase {} must be in (0, 1)", i);
+        }
+        ensure!(batch_size > 0, "batch_size must be > 0");
+        ensure!(temp_search_batch_size > 0, "temp_search_batch_size must be > 0");
         self.partition.anneal(
             objectives, max_iter, init_temp,
             phase_start_probs, phase_end_probs, phase_cooling_rates,
@@ -249,11 +394,22 @@ impl Plan {
         boundary_factor: f64,
         candidates_per_iter: usize,
     ) -> Result<()> {
+        self.ensure_series(series)?;
+        self.ensure_annealable("tabu_balance")?;
         self.partition.tabu_balance(series, max_iter, tabu_tenure, boundary_factor, candidates_per_iter);
         Ok(())
     }
 
     pub fn recombine(&mut self, a: u32, b: u32) -> Result<()> {
+        self.ensure_district(a)?;
+        self.ensure_district(b)?;
+        anyhow::ensure!(a != b, "cannot recombine district {} with itself", a);
+        for d in [a, b] {
+            anyhow::ensure!(!self.partition.is_locked(d), "district {} is locked", d);
+            anyhow::ensure!(!self.partition.part_is_empty(d), "district {} is empty", d);
+        }
+        anyhow::ensure!(self.partition.part_borders_part(a, b), "districts {} and {} are not adjacent", a, b);
+        self.ensure_series("T_20_CENS_Total")?; // recombine currently balances on 2020 census population
         self.partition.recombine_parts(a, b);
         Ok(())
     }
@@ -263,12 +419,10 @@ impl Plan {
     /// `layer` is the geographic level ("block", "vtd", "group", "tract", "county", "state").
     /// `geo_id` is the FIPS identifier for the unit at that level.
     /// `district` is the target district (1-indexed; 0 = unassigned).
-    /// Contiguity is not enforced.
+    /// Contiguity is not enforced. Blocks in locked districts are left unchanged, and
+    /// assigning to a locked district is an error.
     pub fn assign_unit(&mut self, layer: &str, geo_id: &str, district: u32) -> Result<()> {
-        anyhow::ensure!(
-            district <= self.num_districts,
-            "district {} out of range [0, {}]", district, self.num_districts
-        );
+        self.ensure_paintable(district)?;
         let ty = GeoType::from_str(layer)?;
 
         let base = self.map.base()?;
@@ -300,11 +454,10 @@ impl Plan {
     ///
     /// Equivalent to calling `assign_unit` for each geo_id, but iterates the block table only
     /// once, making it O(blocks) rather than O(blocks × n). Contiguity is not enforced.
+    /// Blocks in locked districts are left unchanged, and assigning to a locked district
+    /// is an error.
     pub fn assign_units_batch(&mut self, layer: &str, geo_ids: &[&str], district: u32) -> Result<()> {
-        anyhow::ensure!(
-            district <= self.num_districts,
-            "district {} out of range [0, {}]", district, self.num_districts
-        );
+        self.ensure_paintable(district)?;
         if geo_ids.is_empty() { return Ok(()); }
         let ty = GeoType::from_str(layer)?;
 

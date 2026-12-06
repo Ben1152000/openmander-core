@@ -221,6 +221,24 @@ impl Plan {
         })
     }
 
+    /// Lock or unlock a district (0 = unassigned). While locked, no blocks can be added to or
+    /// removed from it, and optimization algorithms leave it unchanged.
+    pub fn set_district_locked(&mut self, district: u32, locked: bool) -> PyResult<()> {
+        self.inner.set_district_locked(district, locked)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// Whether a district (0 = unassigned) is locked.
+    pub fn is_district_locked(&self, district: u32) -> PyResult<bool> {
+        self.inner.is_district_locked(district)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// The locked districts, in ascending order (0 = unassigned).
+    pub fn locked_districts(&self) -> Vec<u32> {
+        self.inner.locked_districts()
+    }
+
     pub fn recombine<'py>(&mut self, py: Python<'py>, a: u32, b: u32) -> PyResult<()> {
         py.allow_threads(||
             self.inner.recombine(a, b)
@@ -239,15 +257,20 @@ impl Plan {
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
-    /// Load assignments from a CSV path (same validation as Rust `load_csv`)
+    /// Load assignments from a CSV path (same validation as Rust `load_csv`).
+    /// Accepts full block assignments and prefix-compressed files.
     pub fn load_csv(&mut self, path: &str) -> PyResult<()> {
         self.inner.read_from_csv(&PathBuf::from(path))
             .map_err(|e| PyIOError::new_err(e.to_string()))
     }
 
-    /// Save plan to CSV at the given path (non-zero assignments only)
-    pub fn to_csv(&self, path: &str) -> PyResult<()> {
-        self.inner.write_to_csv(&PathBuf::from(path))
+    /// Save plan to CSV at the given path (non-zero assignments only).
+    /// With ``compress=True``, writes ``geo_id_prefix,district`` rows: any geo_id
+    /// prefix whose blocks all share a district is written in place of its blocks.
+    #[pyo3(signature = (path, compress=false))]
+    pub fn to_csv(&self, path: &str, compress: bool) -> PyResult<()> {
+        let path = PathBuf::from(path);
+        if compress { self.inner.write_to_csv_compressed(&path) } else { self.inner.write_to_csv(&path) }
             .map_err(|e| PyIOError::new_err(e.to_string()))
     }
 

@@ -21,17 +21,19 @@ impl Partition {
         boundary_factor: f64,
         candidates_per_iter: usize,
     ) {
-        assert!(self.parts.get(0).is_empty(), "part 0 (unassigned) must be empty");
+        assert!(self.is_settled(), "part 0 (unassigned) must be empty unless it is locked");
         assert!(self.num_parts() > 2, "need at least two parts for tabu_balance");
         assert!(
             self.part_weights().contains(series),
             "part_weights must contain series '{series}'"
         );
 
+        if self.unlocked_parts().len() < 2 { return } // no legal moves between unlocked parts
+
         let mut rng = rand::thread_rng();
 
         // --- 1. Compute target part weight (same as anneal_balance) ---
-        let part_values = (0..self.num_parts())
+        let part_values = (1..self.num_parts()) // part 0 may hold locked unassigned nodes
             .map(|part| self.part_weights().get_as_f64(series, part as usize).unwrap())
             .collect::<Vec<_>>();
         let target = part_values.iter().sum::<f64>() / (self.num_parts() - 1) as f64;
@@ -93,7 +95,7 @@ impl Partition {
                     .graph()
                     .edges(node)
                     .map(|v| self.assignment(v))
-                    .filter(|&p| p != src && p != 0)
+                    .filter(|&p| p != src && p != 0 && !self.is_locked(p))
                     .collect::<Vec<_>>();
                 dest_parts.sort();
                 dest_parts.dedup();
@@ -223,5 +225,44 @@ impl Partition {
         // If you want to *restore* the global best solution, add a method
         // to reset assignments from `best_assignments` and recompute caches.
         *self = best_partition;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::partition::partition::test_helpers::{POP, assign_columns, assign_with_unassigned_column, make_grid_partition, nodes_of};
+
+    #[test]
+    fn tabu_balance_keeps_locked_district() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(3, true);
+        let locked_before = nodes_of(&p, 3);
+
+        p.tabu_balance(POP, 200, 5, 0.5, 8);
+        assert_eq!(nodes_of(&p, 3), locked_before);
+    }
+
+    #[test]
+    fn tabu_balance_is_noop_without_two_unlocked_districts() {
+        let mut p = make_grid_partition(3);
+        assign_columns(&mut p);
+        p.set_locked(1, true);
+        p.set_locked(2, true);
+        let before = p.assignments();
+
+        p.tabu_balance(POP, 50, 5, 0.5, 8);
+        assert_eq!(p.assignments(), before);
+    }
+
+    #[test]
+    fn tabu_balance_accepts_locked_unassigned_nodes() {
+        let mut p = make_grid_partition(2);
+        assign_with_unassigned_column(&mut p);
+        p.set_locked(0, true);
+        let unassigned = nodes_of(&p, 0);
+
+        p.tabu_balance(POP, 200, 5, 0.5, 8);
+        assert_eq!(nodes_of(&p, 0), unassigned);
     }
 }

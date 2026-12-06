@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::Path};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::map::GeoType;
+use crate::map::{DataSource, GeoType};
 use super::{PackFormat, PackSource};
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -62,6 +62,9 @@ pub(crate) struct Manifest {
     bounds: Option<Bounds>,
     levels: Vec<String>,
     counts: BTreeMap<String, usize>,
+    /// Where the data series came from, in the order they were applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<DataSource>,
     files: BTreeMap<String, FileHash>,
 }
 
@@ -88,12 +91,35 @@ impl Manifest {
             bounds,
             levels: GeoType::ALL.iter().map(|ty| ty.to_str().into()).collect(),
             counts: counts.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            sources: Vec::new(),
             files,
         }
     }
 
     pub(crate) fn formats(&self) -> &PackFormats {
         &self.formats
+    }
+
+    #[inline] pub(crate) fn counts(&self) -> &BTreeMap<String, usize> { &self.counts }
+    #[inline] pub(crate) fn fips(&self) -> Option<&str> { self.fips.as_deref() }
+    #[inline] pub(crate) fn sources(&self) -> &[DataSource] { &self.sources }
+
+    /// Replace the recorded data sources.
+    pub(crate) fn set_sources(&mut self, sources: Vec<DataSource>) { self.sources = sources; }
+
+    /// Set the data-file format and swap every `data/...` file entry for `data_files`,
+    /// returning the paths that were dropped (old data files and their parts).
+    pub(crate) fn replace_data_files(
+        &mut self,
+        formats: PackFormats,
+        data_files: BTreeMap<String, FileHash>,
+    ) -> Vec<String> {
+        self.formats = formats;
+        let old: Vec<String> = self.files.keys().filter(|k| k.starts_with("data/")).cloned().collect();
+        for k in &old { self.files.remove(k); }
+        let dropped = old.into_iter().filter(|k| !data_files.contains_key(k)).collect();
+        self.files.extend(data_files);
+        dropped
     }
 
     /// Read manifest from a PackSource

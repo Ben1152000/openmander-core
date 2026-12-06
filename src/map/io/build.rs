@@ -479,7 +479,12 @@ impl Map {
         Ok(())
     }
 
-    /// Build a map pack from the download files in `input_dir`.
+    /// Build a map from the TIGER/crosswalk download files in `input_dir`.
+    ///
+    /// The result holds geometry only: shapes, parent refs, island bridges and the
+    /// geometric columns (`area_m2`, `land_m2`, `water_m2`, centroids,
+    /// `outer_perimeter_m`). Demographic and election data are added afterwards with
+    /// [`Map::add_block_data`].
     #[cfg(feature = "download")]
     pub(crate) fn build_pack(
         input_dir: &Path,
@@ -568,20 +573,6 @@ impl Map {
             }
         }
 
-        if verbose > 0 { eprintln!("[build_pack] loading demographic data"); }
-        let demo_path = input_dir.join(format!(
-            "Demographic_Data_Block_{state_code}/demographic_data_block_{state_code}.v06.csv"
-        ));
-        let demo_data = read_block_csv(&demo_path, "GEOID")?;
-        map.merge_block_data(&mut build_data, demo_data, "GEOID")?;
-
-        if verbose > 0 { eprintln!("[build_pack] loading election data"); }
-        let elec_path = input_dir.join(format!(
-            "Election_Data_Block_{state_code}/election_data_block_{state_code}.v06.csv"
-        ));
-        let elec_data = read_block_csv(&elec_path, "GEOID")?;
-        map.merge_block_data(&mut build_data, elec_data, "GEOID")?;
-
         // Bake island-bridge patches.
         if verbose > 0 { eprintln!("[build_pack] patching island bridges"); }
         if let Some(block_layer) = map.layer_mut(GeoType::Block) {
@@ -607,112 +598,6 @@ impl Map {
 
         Ok(map)
     }
-}
-
-/// Read a block-level CSV (demographic or election data) into `IncomingData`.
-///
-/// Expects a header row with a GEOID column and any number of numeric columns.
-/// If GEOID looks like an integer (no leading zeros to preserve), it is
-/// zero-padded to 15 digits.
-#[cfg(feature = "download")]
-fn read_block_csv(path: &Path, id_col_name: &str) -> Result<IncomingData> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("Failed to open CSV: {}", path.display()))?;
-
-    let mut rdr = csv::ReaderBuilder::new()
-        .has_headers(true)
-        .from_reader(file);
-
-    let headers: Vec<String> = rdr
-        .headers()
-        .context("failed to read CSV headers")?
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-
-    // Find the id column index.
-    let id_col_idx = headers.iter().position(|h| h == id_col_name)
-        .ok_or_else(|| anyhow!("CSV missing id column '{}'", id_col_name))?;
-
-    // Sniff numeric column types from the first data row.
-    let first_record = rdr.records().next()
-        .context("CSV has no data rows")?
-        .context("failed to read first CSV record")?;
-
-    enum ColKind { Id, I64, F64, Skip }
-
-    let col_kinds: Vec<ColKind> = headers.iter().enumerate().map(|(ci, _name)| {
-        if ci == id_col_idx {
-            return ColKind::Id;
-        }
-        let val = first_record.get(ci).unwrap_or("");
-        if val.is_empty() {
-            return ColKind::I64; // default to i64 for empty
-        }
-        // Try i64 first; if it fails or contains '.', use f64.
-        if val.contains('.') || val.contains('e') || val.contains('E') {
-            ColKind::F64
-        } else if val.parse::<i64>().is_ok() {
-            ColKind::I64
-        } else {
-            ColKind::Skip
-        }
-    }).collect();
-
-    let i64_col_indices: Vec<usize> = col_kinds.iter().enumerate()
-        .filter_map(|(ci, k)| if matches!(k, ColKind::I64) { Some(ci) } else { None })
-        .collect();
-    let f64_col_indices: Vec<usize> = col_kinds.iter().enumerate()
-        .filter_map(|(ci, k)| if matches!(k, ColKind::F64) { Some(ci) } else { None })
-        .collect();
-
-    let mut id_col:   Vec<String>              = Vec::new();
-    let mut i64_cols: Vec<(String, Vec<i32>)>  = i64_col_indices.iter()
-        .map(|&ci| (headers[ci].clone(), Vec::new()))
-        .collect();
-    let mut f64_cols: Vec<(String, Vec<f64>)>  = f64_col_indices.iter()
-        .map(|&ci| (headers[ci].clone(), Vec::new()))
-        .collect();
-
-    // Helper to zero-pad GEOID to 15 digits if it looks numeric.
-    let pad_geoid = |s: &str| -> String {
-        if s.len() < 15 && s.chars().all(|c| c.is_ascii_digit()) {
-            format!("{:0>15}", s)
-        } else {
-            s.to_string()
-        }
-    };
-
-    // Process the first record (already read for sniffing).
-    {
-        let id_val = first_record.get(id_col_idx).unwrap_or("");
-        id_col.push(pad_geoid(id_val));
-        for (out_idx, &ci) in i64_col_indices.iter().enumerate() {
-            let v = first_record.get(ci).unwrap_or("0");
-            i64_cols[out_idx].1.push(v.parse::<i32>().unwrap_or(0));
-        }
-        for (out_idx, &ci) in f64_col_indices.iter().enumerate() {
-            let v = first_record.get(ci).unwrap_or("0");
-            f64_cols[out_idx].1.push(v.parse::<f64>().unwrap_or(0.0));
-        }
-    }
-
-    // Process remaining records.
-    let mut record = csv::StringRecord::new();
-    while rdr.read_record(&mut record).context("failed to read CSV record")? {
-        let id_val = record.get(id_col_idx).unwrap_or("");
-        id_col.push(pad_geoid(id_val));
-        for (out_idx, &ci) in i64_col_indices.iter().enumerate() {
-            let v = record.get(ci).unwrap_or("0");
-            i64_cols[out_idx].1.push(v.parse::<i32>().unwrap_or(0));
-        }
-        for (out_idx, &ci) in f64_col_indices.iter().enumerate() {
-            let v = record.get(ci).unwrap_or("0");
-            f64_cols[out_idx].1.push(v.parse::<f64>().unwrap_or(0.0));
-        }
-    }
-
-    Ok(IncomingData { id_col, i64_cols, f64_cols })
 }
 
 /// Read a pipe-delimited VTD crosswalk file and return a block → VTD geo_id map.

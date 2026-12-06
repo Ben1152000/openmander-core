@@ -1,0 +1,32 @@
+# Delaware: Dave's Redistricting v06 plus Redistricting Data Hub results.
+# Order: DRA demographics first (the 2026 split weights blocks by V_20_VAP_Total), then
+# RDH, then DRA elections, so DRA's numbers win where both cover a race (E_24_PRES).
+# RDH adds the other 2024 statewide races, the at-large House seat, and 2026.
+# RDH files are downloaded by hand from redistrictingdatahub.org into
+# openmander-data/sources/rdh/DE/ (paths are relative to this file).
+
+[[source]]
+adapter = "dra"
+dataset = "demographic"
+version = "v06"
+
+[[source]]
+adapter = "rdh_block"
+path = "../../../../openmander-data/sources/rdh/DE/de_2024_gen_2020_blocks_csv.zip"
+version = "2024-general"
+
+# 2026 general results are precinct-level: split to blocks by voting-age population, using
+# the 2024 block file's PRECINCTID column as the block -> precinct crosswalk. Three
+# precincts created after 2024 (Kent 31-16, New Castle 02-27, Sussex 41-16; about 600
+# votes) have no blocks in it and are dropped.
+[[source]]
+adapter = "rdh"
+path = "../../../../openmander-data/sources/rdh/DE/de_2026_gen_prec_csv.zip"
+id_col = "UNIQUE_ID"
+version = "2026-general"
+split = { level = "precinct", unmatched = "drop", crosswalk = { path = "../../../../openmander-data/sources/rdh/DE/de_2024_gen_2020_blocks_csv.zip", unit_col = "PRECINCTID" } }
+
+[[source]]
+adapter = "dra"
+dataset = "election"
+version = "v06"

@@ -109,6 +109,14 @@ fn read_map_from_pack_source_with_formats(src: &dyn PackSource, formats: &PackFo
     map.layer(GeoType::Block)
         .ok_or_else(|| anyhow::anyhow!("Pack missing required bottom layer: block"))?;
 
+    // Carry pack metadata (state, data provenance) so a read → write round trip keeps it.
+    if src.has("manifest.json") && let Ok(manifest) = Manifest::from_pack_source(src) {
+        map.state_abbr = manifest.fips()
+            .and_then(util::fips_to_state_abbr)
+            .map(str::to_string);
+        map.sources = manifest.sources().to_vec();
+    }
+
     Ok(map)
 }
 

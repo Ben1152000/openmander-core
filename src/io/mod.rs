@@ -11,8 +11,10 @@
 
 pub(crate) mod csv {
     pub(crate) mod pack;
+    mod prefix;
     mod read;
     mod write;
+    pub(crate) use prefix::*;
     pub(crate) use read::*;
     pub(crate) use write::*;
 }

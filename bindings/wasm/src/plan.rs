@@ -47,6 +47,19 @@ struct ObjectiveConfig {
     weights: Option<Vec<f64>>,
 }
 
+/// Build objectives from config, rejecting a weights list whose length doesn't match the
+/// metrics (`Objective::new` would panic, which traps the WASM instance).
+fn build_objectives(configs: Vec<ObjectiveConfig>) -> Result<Vec<openmander_core::Objective>, JsValue> {
+    configs.into_iter().enumerate().map(|(i, o)| {
+        if let Some(weights) = &o.weights && weights.len() != o.metrics.len() {
+            return Err(js_err(format!(
+                "objective {i}: {} weights given for {} metrics", weights.len(), o.metrics.len())));
+        }
+        let metrics = o.metrics.into_iter().map(MetricConfig::into_metric).collect();
+        Ok(openmander_core::Objective::new(metrics, o.weights))
+    }).collect()
+}
+
 #[derive(Deserialize)]
 struct AnnealConfig {
     objectives:              Vec<ObjectiveConfig>,
@@ -158,12 +171,7 @@ impl WasmPlan {
         let config: AnnealConfig = serde_json::from_str(&config_json)
             .map_err(|e| js_err(format!("Invalid anneal config: {e}")))?;
 
-        let objectives: Vec<openmander_core::Objective> = config.objectives.into_iter()
-            .map(|o| {
-                let metrics = o.metrics.into_iter().map(MetricConfig::into_metric).collect();
-                openmander_core::Objective::new(metrics, o.weights)
-            })
-            .collect();
+        let objectives = build_objectives(config.objectives)?;
 
         if objectives.is_empty() {
             return Err(js_err("anneal_tune_temp_from_json: objectives must not be empty"));
@@ -177,7 +185,7 @@ impl WasmPlan {
             config.phase_start_probs[0],
             config.init_temp,
             config.temp_search_batch_size,
-        );
+        ).map_err(js_err)?;
 
         Ok(tuned)
     }
@@ -193,12 +201,7 @@ impl WasmPlan {
         let config: AnnealConfig = serde_json::from_str(&config_json)
             .map_err(|e| js_err(format!("Invalid anneal config: {e}")))?;
 
-        let objectives: Vec<openmander_core::Objective> = config.objectives.into_iter()
-            .map(|o| {
-                let metrics = o.metrics.into_iter().map(MetricConfig::into_metric).collect();
-                openmander_core::Objective::new(metrics, o.weights)
-            })
-            .collect();
+        let objectives = build_objectives(config.objectives)?;
 
         if objectives.is_empty() {
             return Err(js_err("anneal_chunk_from_json: objectives must not be empty"));
@@ -212,7 +215,7 @@ impl WasmPlan {
             temperature,
             config.phase_cooling_rates[0],
             config.batch_size,
-        );
+        ).map_err(js_err)?;
 
         let obj = Object::new();
         Reflect::set(&obj, &"new_temp".into(),     &new_temp.into())    .unwrap();
@@ -269,12 +272,7 @@ impl WasmPlan {
         let config: AnnealConfig = serde_json::from_str(&config_json)
             .map_err(|e| js_err(format!("Invalid anneal config: {e}")))?;
 
-        let objectives: Vec<openmander_core::Objective> = config.objectives.into_iter()
-            .map(|o| {
-                let metrics = o.metrics.into_iter().map(MetricConfig::into_metric).collect();
-                openmander_core::Objective::new(metrics, o.weights)
-            })
-            .collect();
+        let objectives = build_objectives(config.objectives)?;
 
         self.inner.anneal(
             &objectives,
@@ -317,6 +315,17 @@ impl WasmPlan {
 
     pub fn recombine(&mut self, a: u32, b: u32) -> Result<(), JsValue> {
         self.inner.recombine(a, b).map_err(js_err)
+    }
+
+    /// Lock or unlock a district (0 = unassigned). While locked, no blocks can be added to or
+    /// removed from it, and optimization algorithms leave it unchanged.
+    pub fn set_district_locked(&mut self, district: u32, locked: bool) -> Result<(), JsValue> {
+        self.inner.set_district_locked(district, locked).map_err(js_err)
+    }
+
+    /// The locked districts, in ascending order (0 = unassigned).
+    pub fn locked_districts(&self) -> Uint32Array {
+        Uint32Array::from(self.inner.locked_districts().as_slice())
     }
 
     /// Assign all blocks belonging to a geographic unit to a given district.
@@ -363,13 +372,15 @@ impl WasmPlan {
     }
 
     /// Load assignments from CSV *text* (browser has no file paths).
+    /// Accepts full block assignments and prefix-compressed files.
     pub fn load_csv_text(&mut self, csv: String) -> Result<(), JsValue> {
         self.inner.load_csv(&csv).map_err(js_err)
     }
 
-    /// Export CSV as *text*.
-    pub fn to_csv_text(&self) -> Result<String, JsValue> {
-        self.inner.to_csv().map_err(js_err)
+    /// Export CSV as *text*. With `compress`, writes `geo_id_prefix,district` rows.
+    pub fn to_csv_text(&self, compress: Option<bool>) -> Result<String, JsValue> {
+        if compress.unwrap_or(false) { self.inner.to_csv_compressed() } else { self.inner.to_csv() }
+            .map_err(js_err)
     }
 
     /// Export layer geometries as GeoJSON FeatureCollection with district assignments.

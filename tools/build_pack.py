@@ -2,12 +2,15 @@
 """
 Build a state pack, convert it to PMTiles (webpack) format, and optionally copy it to the app.
 
-Downloads census data if needed, builds the parquet pack, then converts to PMTiles.
+Downloads Census geometry and builds a geometry-only parquet pack, adds block data
+(demographics, elections) from the state's source spec in tools/sources/, then converts
+to PMTiles.
 
 Requires openmander to be installed in the current Python environment.
 
 Usage:
     python build_pack.py [state_code] [--no-vtd] [--verbose] [--no-split] [--split-size=MB] [-f]
+                         [--refresh-data]
 
 Example:
     python build_pack.py IL
@@ -15,6 +18,9 @@ Example:
     python build_pack.py IL -f               # rebuild even if pack already exists
     python build_pack.py IL --no-split       # skip file splitting
     python build_pack.py IL --split-size=25  # split at 25 MiB instead of 50 MiB
+    python build_pack.py IL --refresh-data   # keep geometry, re-apply the source spec
+
+To update only the data of an existing pack (no PMTiles rebuild), use refresh_data.py.
 """
 
 import hashlib
@@ -30,6 +36,32 @@ import openmander
 DATA_DIR = Path(__file__).parent.parent
 
 CHUNK_SIZE = 50 * 1024 * 1024  # 50 MiB
+
+# Block-data source specs: sources/states/<ST>.toml, else sources/default.toml.
+SOURCES_DIR = Path(__file__).parent / "sources"
+
+
+def spec_path(state_code: str) -> Path:
+    """The source spec that applies to a state."""
+    state_file = SOURCES_DIR / "states" / f"{state_code.upper()}.toml"
+    return state_file if state_file.exists() else SOURCES_DIR / "default.toml"
+
+
+def apply_state_sources(mp, state_code: str, *, reset: bool, refresh: bool = False,
+                        verbose: bool = False) -> None:
+    """Apply a state's source spec to an openmander.Map in place."""
+    sources = openmander.load_source_spec(str(spec_path(state_code)))
+    reports = mp.apply_sources(sources, reset=reset, refresh=refresh, verbose=int(verbose))
+    for src, r in zip(sources, reports):
+        label = " ".join(str(v) for k, v in src.items() if k in ("adapter", "dataset", "version", "name", "path"))
+        print(f"  {label}: +{len(r['added'])} new, {len(r['replaced'])} replaced series; "
+              f"{r['matched_rows']} rows matched, {r['unmatched_rows']} unmatched, "
+              f"{r['blocks_without_data']} blocks without data")
+        if "split" in r:
+            sp = r["split"]
+            dropped = f" (dropped: {', '.join(sp['dropped_units'])})" if sp["dropped_units"] else ""
+            print(f"    split: {sp['matched_units']} of {sp['data_units']} units matched{dropped}; "
+                  f"{len(sp['uniform_units'])} split equally")
 
 
 def split_large_files(pack_dir: Path, chunk_size: int = CHUNK_SIZE) -> None:
@@ -83,6 +115,7 @@ def build_pack_for_state(
     rebuild: bool = False,
     do_split: bool = True,
     split_size_mb: int = 50,
+    refresh_data: bool = False,
 ) -> None:
     """Build a single state pack end-to-end. Raises on failure."""
     chunk_size = split_size_mb * 1024 * 1024
@@ -99,25 +132,35 @@ def build_pack_for_state(
         print(f"\n[Step 1] Removing existing pack (--force)...")
         shutil.rmtree(original_pack_dir)
 
+    built_geometry = False
     if not original_pack_dir.exists():
         print(f"\n[Step 1] Pack not found at {original_pack_dir}")
-        print(f"  Downloading data and building pack for {state_code}...")
+        print(f"  Downloading geometry and building pack for {state_code}...")
         result_path = openmander.build_pack(
             state_code,
             path=str(state_dir),
             has_vtd=has_vtd,
+            sources=[],
             verbose=verbose,
         )
-        print(f"  Built pack at {result_path}")
+        print(f"  Built geometry-only pack at {result_path}")
+        built_geometry = True
     else:
         print(f"\n[Step 1] Using existing pack: {original_pack_dir}")
+
+    map_original = openmander.Map(str(original_pack_dir))
+    print(f"  Read pack (parquet format)")
+
+    # Block data: applied to a fresh geometry build, or re-applied on request.
+    if built_geometry or refresh_data:
+        print(f"\n[Step 1b] Adding block data from {spec_path(state_code)}...")
+        apply_state_sources(map_original, state_code, reset=not built_geometry, verbose=bool(verbose))
+        map_original.write_data(str(original_pack_dir))
+        print(f"  Wrote data tables to {original_pack_dir}")
 
     # Step 2: Convert parquet -> PMTiles
     pmtiles_pack_dir = state_dir / f"{state_code}_2020_webpack"
     print(f"\n[Step 2] Converting parquet -> PMTiles...")
-
-    map_original = openmander.Map(str(original_pack_dir))
-    print(f"  Read pack (parquet format)")
 
     pmtiles_pack_dir.mkdir(parents=True, exist_ok=True)
     map_original.to_pack(str(pmtiles_pack_dir), format="pmtiles")
@@ -157,6 +200,7 @@ def main():
                 (int(f.split("=", 1)[1]) for f in flags if f.startswith("--split-size=")),
                 50,
             ),
+            refresh_data="--refresh-data" in flags,
         )
     except Exception as e:
         print(f"Error: {e}")

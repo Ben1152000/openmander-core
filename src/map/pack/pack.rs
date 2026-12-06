@@ -12,7 +12,9 @@ use anyhow::{Context, anyhow};
 use crate::map::{Map, util};
 
 #[cfg(feature = "download")]
-use super::download::{cleanup_download_dir, download_data, download_big_file};
+use super::download::{cleanup_download_dir, download_big_file, download_data};
+#[cfg(feature = "download")]
+use crate::map::sources::{BlockSource, SourceOptions};
 
 /// Lightweight existence check for a remote file.
 /// Returns Ok(true) if it exists, Ok(false) if it's 404/410, Err(_) otherwise.
@@ -49,10 +51,14 @@ pub(crate) fn remote_file_exists(url: &str) -> Result<bool> {
     }
 }
 
-/// Download data files for a state, build the map pack, and write it to a new directory in `path`.
-/// Returns the path to the new pack directory.
+/// Download the geometry inputs for a state, build the map pack, add `sources`, and write
+/// it to a new directory `<STATE>_2020_pack` in `path`. Returns the pack directory.
+///
+/// The build itself uses geometry only. `sources` are then added in order through
+/// [`Map::add_source`]; pass [`BlockSource::defaults`] for Dave's Redistricting
+/// demographics + elections, or an empty slice for a geometry-only pack.
 #[cfg(feature = "download")]
-pub fn build_pack(state_code: &str, path: &Path, has_vtd: bool, verbose: u8) -> Result<PathBuf> {
+pub fn build_pack(state_code: &str, path: &Path, has_vtd: bool, sources: &[BlockSource], verbose: u8) -> Result<PathBuf> {
     let state_code = state_code.to_ascii_uppercase();
     util::require_dir_exists(path)?;
 
@@ -65,14 +71,26 @@ pub fn build_pack(state_code: &str, path: &Path, has_vtd: bool, verbose: u8) -> 
     let fips = util::state_abbr_to_fips(&state_code)
         .with_context(|| format!("Unknown state/territory postal code: {state_code}"))?;
 
-    let map = Map::build_pack(&download_dir, &state_code, fips, has_vtd, verbose)?;
-    if verbose > 0 { eprintln!("Built pack for {state_code}"); }
-    map.write_to_pack( &pack_dir)?;
+    let mut map = Map::build_pack(&download_dir, &state_code, fips, has_vtd, verbose)?;
+    if verbose > 0 { eprintln!("Built geometry for {state_code}"); }
+
+    let opts = SourceOptions { verbose, ..Default::default() };
+    map.apply_sources(sources, false, &opts)?;
+
+    map.write_to_pack(&pack_dir)?;
     if verbose > 0 { eprintln!("Wrote pack to {}", pack_dir.display()); }
 
     cleanup_download_dir(&pack_dir, verbose)?;
 
     Ok(pack_dir)
+}
+
+/// Download `url` to `out_path` (written atomically; replaces an existing file).
+/// Uses the crate's bundled TLS roots, so it works where the system Python's
+/// certificate store is not set up.
+#[cfg(feature = "download")]
+pub fn download_file(url: &str, out_path: &Path) -> Result<()> {
+    download_big_file(url.to_string(), out_path, true)
 }
 
 /// Download the full map pack for a given state into `path`.
@@ -88,7 +106,7 @@ pub fn download_pack(state_code: &str, path: &Path, verbose: u8) -> Result<PathB
     let pack_url = format!("https://media.githubusercontent.com/media/Ben1152000/openmander-data/master/packs/{state_code}/{pack_name}.zip");
     if !remote_file_exists(&pack_url)? {
         if verbose > 0 { eprintln!("No prebuilt pack found for {state_code}, building locally..."); }
-        return build_pack(&state_code, path, true, verbose)
+        return build_pack(&state_code, path, true, &BlockSource::defaults(), verbose)
     }
 
     let zip_path = path.join(format!("{pack_name}.zip"));

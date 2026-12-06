@@ -31,4 +31,7 @@ plan.equalize("T_20_CENS_Total", tolerance=0.002, max_iter=1000)
 
 # Output the block assignments to a csv file.
 plan.to_csv("IL-block-assign.csv")
+
+# Or write a prefix-compressed file (whole counties/tracts collapse to one row).
+plan.to_csv("IL-block-assign.csv", compress=True)
 ```

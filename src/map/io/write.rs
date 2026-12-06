@@ -30,27 +30,10 @@ fn pmtiles_zoom_range_for_layer(ty: GeoType) -> (u8, u8) {
 }
 
 impl MapLayer {
-    fn write_to_pack_sink_with_formats(
-        &self,
-        sink: &mut dyn PackSink,
-        formats: &PackFormats,
-        counts: &mut BTreeMap<&'static str, usize>,
-        hashes: &mut BTreeMap<String, FileHash>,
-    ) -> Result<()> {
+    /// Encode this layer's data table, returning its pack path and bytes.
+    fn encode_data(&self, formats: &PackFormats) -> Result<(String, Vec<u8>)> {
         let layer_name = self.ty().to_str();
-
-        let data_ext = match formats.data.as_str() {
-            "parquet" => "parquet",
-            "csv"     => "csv",
-            _ => return Err(anyhow::anyhow!(
-                "Unsupported data format: {}. Use 'parquet' or 'csv'.", formats.data
-            )),
-        };
-        let data_file = format!("data/{layer_name}.{data_ext}");
-
-        counts.insert(layer_name, self.geo_ids.len());
-
-        let data_bytes = match formats.data.as_str() {
+        let bytes = match formats.data.as_str() {
             "csv" => crate::io::csv::pack::write_pack_csv(
                 &self.geo_ids, &self.unit_names, &self.parents, &self.unit_weights,
             )?,
@@ -62,10 +45,24 @@ impl MapLayer {
             "parquet" => return Err(anyhow::anyhow!(
                 "Parquet format requires the 'parquet' feature to be enabled"
             )),
-            _ => return Err(anyhow::anyhow!(
-                "Unsupported data format: {}. Use 'parquet' or 'csv'.", formats.data
+            other => return Err(anyhow::anyhow!(
+                "Unsupported data format: {other}. Use 'parquet' or 'csv'."
             )),
         };
+        Ok((format!("data/{layer_name}.{}", formats.data), bytes))
+    }
+
+    fn write_to_pack_sink_with_formats(
+        &self,
+        sink: &mut dyn PackSink,
+        formats: &PackFormats,
+        counts: &mut BTreeMap<&'static str, usize>,
+        hashes: &mut BTreeMap<String, FileHash>,
+    ) -> Result<()> {
+        let layer_name = self.ty().to_str();
+        counts.insert(layer_name, self.geo_ids.len());
+
+        let (data_file, data_bytes) = self.encode_data(formats)?;
         sink.put(&data_file, &data_bytes)?;
         hashes.insert(data_file, FileHash { sha256: sha256_bytes(&data_bytes) });
 
@@ -154,6 +151,50 @@ impl Map {
         Ok(())
     }
 
+    /// Rewrite only the data tables (`data/<layer>.<ext>`) and `manifest.json` of an
+    /// existing pack directory. Geometry files (region graphs, PMTiles) are left alone,
+    /// which is what makes swapping block data cheap. Data files the old manifest listed
+    /// but the new one does not (e.g. split `.partNNN` chunks) are deleted.
+    ///
+    /// The map must have been read from a pack with the same geometry (unit counts are
+    /// checked against the manifest).
+    pub fn write_data_to_pack(&self, path: &Path, format: PackFormat) -> Result<()> {
+        let mut sink = DiskPack::new(path);
+        let mut manifest = Manifest::from_pack_source(&sink)
+            .with_context(|| format!("No readable manifest.json in {}", path.display()))?;
+
+        for layer in self.layers_iter() {
+            let name = layer.ty().to_str();
+            if let Some(&expected) = manifest.counts().get(name) {
+                anyhow::ensure!(
+                    expected == layer.len(),
+                    "pack at {} has {expected} {name} units but this map has {}; \
+                     data can only be rewritten into a pack with the same geometry",
+                    path.display(), layer.len(),
+                );
+            }
+        }
+
+        let formats = PackFormats::from_pack_format(format);
+        let mut hashes: BTreeMap<String, FileHash> = BTreeMap::new();
+        for layer in self.layers_iter() {
+            let (file, bytes) = layer.encode_data(&formats)?;
+            sink.put(&file, &bytes)?;
+            hashes.insert(file, FileHash { sha256: sha256_bytes(&bytes) });
+        }
+
+        for rel in manifest.replace_data_files(formats, hashes) {
+            let stale = path.join(&rel);
+            if stale.exists() {
+                std::fs::remove_file(&stale)
+                    .with_context(|| format!("Failed to remove stale data file {}", stale.display()))?;
+            }
+        }
+        manifest.set_sources(self.sources.clone());
+        sink.put("manifest.json", &serde_json::to_vec_pretty(&manifest)?)?;
+        Ok(())
+    }
+
     /// Write pack into any [`PackSink`] using the default format.
     pub fn write_to_pack_sink(&self, sink: &mut dyn PackSink, pack_root_for_manifest: &Path) -> Result<()> {
         self.write_to_pack_sink_with_format(sink, pack_root_for_manifest, PackFormat::default())
@@ -183,7 +224,8 @@ impl Map {
         }
 
         let (name, fips) = self.state_name_and_fips();
-        let manifest = Manifest::new(pack_root_for_manifest, counts, file_hashes, formats, self.compute_bounds(), name, fips);
+        let mut manifest = Manifest::new(pack_root_for_manifest, counts, file_hashes, formats, self.compute_bounds(), name, fips);
+        manifest.set_sources(self.sources.clone());
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
         sink.put("manifest.json", &manifest_bytes)?;
 
@@ -201,13 +243,9 @@ impl Map {
     ) -> Result<()> {
         for layer in self.layers_iter() {
             let layer_name = layer.ty().to_str();
-            let data_file = format!("data/{layer_name}.csv");
-
             counts.insert(layer_name, layer.geo_ids.len());
 
-            let data_bytes = crate::io::csv::pack::write_pack_csv(
-                &layer.geo_ids, &layer.unit_names, &layer.parents, &layer.unit_weights,
-            )?;
+            let (data_file, data_bytes) = layer.encode_data(formats)?;
             sink.put(&data_file, &data_bytes)?;
             file_hashes.insert(data_file.clone(), FileHash { sha256: sha256_bytes(&data_bytes) });
 
@@ -282,7 +320,7 @@ impl Map {
         }
 
         let (name, fips) = self.state_name_and_fips();
-        let manifest = Manifest::new(
+        let mut manifest = Manifest::new(
             pack_root_for_manifest,
             (*counts).clone(),
             (*file_hashes).clone(),
@@ -291,6 +329,7 @@ impl Map {
             name,
             fips,
         );
+        manifest.set_sources(self.sources.clone());
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
         sink.put("manifest.json", &manifest_bytes)?;
 
